@@ -1,0 +1,2 @@
+MLKEM.NetCore.Tests/TestVectors/keygen.json -text
+MLKEM.NetCore.Tests/TestVectors/encapdecap.json -text

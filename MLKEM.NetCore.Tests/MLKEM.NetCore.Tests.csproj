@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\MLKEM.NetCore\MLKEM.NetCore.csproj" />
+    <None Update="TestVectors/*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
