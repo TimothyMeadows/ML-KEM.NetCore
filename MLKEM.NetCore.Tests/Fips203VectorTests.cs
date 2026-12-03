@@ -45,6 +45,14 @@ public class Fips203VectorTests
         }
     }
 
+    internal static (byte[] Key, byte[] Ciphertext, byte[] Secret) ValidDecapsulation(MLKemParameterSet set)
+    {
+        var group = Group(KemGroups, 4 + (int)set);
+        var test = group.GetProperty("tests").EnumerateArray()
+            .First(test => test.GetProperty("testPassed").GetBoolean());
+        return (Hex(test, "dk"), Hex(test, "c"), Hex(test, "k"));
+    }
+
     private static string Function(JsonElement group) => group.GetProperty("function").GetString()!;
     private static JsonElement Group(JsonElement groups, int id) =>
         groups.EnumerateArray().Single(group => group.GetProperty("tgId").GetInt32() == id);
