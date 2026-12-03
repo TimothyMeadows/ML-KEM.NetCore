@@ -29,11 +29,12 @@ var aliceBytes = aliceSecret.Read().AsSpan(0, kem.SharedSecretBytes);
 var bobBytes = bobSecret.Read().AsSpan(0, kem.SharedSecretBytes);
 ```
 
-Dispose the pinned key and shared-secret buffers promptly. `Read()` exposes
-the backing array, which can be larger than the logical value. Use the
-advertised byte lengths and do not access the array after disposal. Holding
-a span or array reference does not extend the lifetime of the pinned buffer.
-Inputs should remain stable while an operation reads them.
+Dispose the `PinnedSecret` key and shared-secret buffers promptly. `Read()`
+exposes the exact-length backing array. Keep the owner alive while using the
+array or a span, avoid access after disposal, and synchronize access and
+disposal if sharing a buffer across threads. `Clone()` creates an independent
+pinned copy that also requires disposal. Inputs should remain stable while an
+operation reads them.
 
 ## Key and ciphertext formats
 
@@ -44,11 +45,10 @@ Inputs should remain stable while an operation reads them.
 | `MLKem1024` | 1568 | 3168 | 1568 | 32 |
 
 Sizes are in bytes. The expanded private key is `dkPKE || ek || H(ek) || z`.
-A compact 64-byte `d || z` seed can be expanded with `GenerateKeyPair(d, z)`.
-The deterministic APIs accept exactly 32 bytes per seed or encapsulation
-message and are intended for seed expansion, test vectors, or protocols
-that enforce their own fresh private randomness. Ordinary callers should use
-`GenerateKeyPair()` and `Encapsulate(publicKey)`.
+For fresh keys and encapsulations, use `GenerateKeyPair()` and
+`Encapsulate(publicKey)`. Both generate their required randomness internally.
+Use `ImportSeed(d, z)` only to recover a key from two stored 32-byte seeds.
+Treat the compact 64-byte `d || z` seed as private-key material.
 
 Encapsulation rejects an incorrectly sized key or a noncanonical public
 polynomial. Decapsulation rejects incorrectly sized inputs and a mismatch
@@ -59,6 +59,9 @@ successful shared secret. Applications should authenticate the payload using
 their protocol and should keep key validation errors distinct from payload
 authentication failures.
 
+For upgrades involving persisted keys or ciphertexts, see the
+[migration runbook](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/migration.md).
+
 ## Validation and security scope
 
 ```sh
@@ -68,10 +71,10 @@ dotnet test MLKEM.sln -c Release
 The tests use pinned NIST ACVP fixtures and independently generated SHA3/SHAKE
 and rejection outputs. They run offline after NuGet restore. OpenSSL 3.5+
 is used as a separate interoperability oracle. See the [validation
-report](docs/security/validation.md) for commands, results, and runner scope.
+report](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/validation.md) for commands, results, and runner scope.
 
-The implementation wipes its owned secret buffers and uses PinnedMemory
-2.0.1 for returned secrets. OS page locking is best effort. Explicit cleanup
+The implementation wipes its owned secret buffers. Returned `PinnedSecret`
+objects own exact-length buffers pinned by the GC. OS page locking is best effort. Explicit cleanup
 covers owned buffers and carries no guarantee about registers, historical
 GC copies, or operating-system snapshots. FIPS 203 vector results do not
 establish FIPS 140 validation. Runtime code-generation evidence is scoped to

@@ -148,8 +148,11 @@ OpenSSL 3.5.7 release archive checksum, builds the CLI, and runs the oracle
 and interoperability assertions. The same archive and checksum were used
 for a successful local build and interop run. `actionlint` 1.7.11 passed
 locally.
-The workflow has not executed on GitHub runners from this local branch.
-Windows x64 correctness and hosted CI acceptance remain open. Running
-the validation workflow for the branch and retaining the Linux, Windows,
-and OpenSSL job artifacts is the outstanding CI step.
+The hosted workflow passed all five jobs on re-audited revision
+`a93aaf19bfc2174047486b0a7068ea8810ca5be4`. Ubuntu and Windows x64 each
+passed 326 tests in default and scalar modes using SDK 8.0.428. The
+OpenSSL oracle matched 180 NIST algorithm cases and passed all six
+interoperability combinations. That run is the baseline for the follow-up
+changes to secret ownership, deterministic API visibility and test dependencies.
+[GitHub Actions run](https://github.com/TimothyMeadows/ML-KEM.NetCore/actions/runs/47201231536)
 [Upstream OpenSSL 3.5.7 release](https://github.com/openssl/openssl/releases/tag/openssl-3.5.7)

@@ -4,7 +4,7 @@ The 2.0.0 candidate changes the cryptographic format from the 1.0.0
 implementation to FIPS 203. Raw key, ciphertext, and shared-secret lengths
 stay the same. The bytes and their cryptographic meaning change, so persisted
 keys and ciphertexts and existing peer versions require a coordinated migration.
-The public API signatures are unchanged. Malformed public polynomial encodings
+Malformed public polynomial encodings
 and incorrect embedded private-key hashes now raise argument errors.
 A correctly sized invalid ciphertext still returns a secret through implicit
 rejection, whose derivation now follows the standard.
@@ -15,6 +15,19 @@ Length checks cannot detect legacy material. Use the explicit version
 before decapsulation and never retry legacy decapsulation in response to a
 standard-path decryption or authentication failure. A saved d/z seed expands
 to the standard key under 2.0.0 and cannot reproduce the previous output.
+
+## API changes
+
+- Use `PinnedSecret` for explicit variable types that previously used
+  `PinnedMemory<byte>`. This affects the secret key and shared secret result
+  properties, the return type of `Decapsulate`, and the result constructors.
+  Existing `using` and `Read().AsSpan()` patterns still work. A returned
+  buffer's length is exactly `Length`. Dispose cloned buffers independently.
+- Replace `GenerateKeyPair(d, z)` with `ImportSeed(d, z)` for stored seeds.
+  Keep both seeds private. Use `GenerateKeyPair()` when generating new keys.
+- Use `Encapsulate(publicKey)` for production encapsulation. It obtains
+  fresh randomness internally. Deterministic encapsulation is internal and
+  continues to support the library's conformance tests.
 
 ## Rollout
 

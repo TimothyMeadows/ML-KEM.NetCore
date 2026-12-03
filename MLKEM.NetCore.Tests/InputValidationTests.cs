@@ -107,15 +107,15 @@ public class InputValidationTests
             Assert.Throws<ArgumentException>("cipherText", () => kem.Decapsulate(key, new byte[ciphertext.Length + delta]));
             Assert.Throws<ArgumentException>("publicKey", () => kem.Encapsulate(new byte[ek.Length + delta]));
             Assert.Throws<ArgumentException>("m", () => kem.EncapsulateDeterministic(ek, new byte[32 + delta]));
-            Assert.Throws<ArgumentException>("d", () => kem.GenerateKeyPair(new byte[32 + delta], seed));
-            Assert.Throws<ArgumentException>("z", () => kem.GenerateKeyPair(seed, new byte[32 + delta]));
+            Assert.Throws<ArgumentException>("d", () => kem.ImportSeed(new byte[32 + delta], seed));
+            Assert.Throws<ArgumentException>("z", () => kem.ImportSeed(seed, new byte[32 + delta]));
         }
         Assert.Throws<ArgumentException>("secretKey", () => kem.Decapsulate([], ciphertext));
         Assert.Throws<ArgumentException>("cipherText", () => kem.Decapsulate(key, []));
         Assert.Throws<ArgumentException>("publicKey", () => kem.Encapsulate([]));
         Assert.Throws<ArgumentException>("m", () => kem.EncapsulateDeterministic(ek, []));
-        Assert.Throws<ArgumentException>("d", () => kem.GenerateKeyPair([], seed));
-        Assert.Throws<ArgumentException>("z", () => kem.GenerateKeyPair(seed, []));
+        Assert.Throws<ArgumentException>("d", () => kem.ImportSeed([], seed));
+        Assert.Throws<ArgumentException>("z", () => kem.ImportSeed(seed, []));
         Assert.Throws<ArgumentOutOfRangeException>("parameterSet", () => new MLKem((MLKemParameterSet)(-1)));
     }
 }

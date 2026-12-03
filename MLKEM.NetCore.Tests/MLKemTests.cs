@@ -23,7 +23,7 @@ public class MLKemTests
             m[i] = (byte)(255 - i);
         }
 
-        var keyPair = kem.GenerateKeyPair(d, z);
+        var keyPair = kem.ImportSeed(d, z);
         using (keyPair.SecretKey)
         {
             var sk = keyPair.SecretKey.Read().AsSpan(0, kem.SecretKeyBytes).ToArray();
@@ -110,7 +110,7 @@ public class MLKemTests
         var z = Enumerable.Range(32, 32).Select(i => (byte)i).ToArray();
         var m = Enumerable.Range(64, 32).Select(i => (byte)i).ToArray();
 
-        var keyPair = kem.GenerateKeyPair(d, z);
+        var keyPair = kem.ImportSeed(d, z);
         using (keyPair.SecretKey)
         {
             var sk = keyPair.SecretKey.Read().AsSpan(0, kem.SecretKeyBytes).ToArray();
@@ -149,7 +149,7 @@ public class MLKemSimdTests
         try
         {
             MLKem.SimdExecutionMode = MLKem.SimdMode.ForceDisabled;
-            var scalarKeys = kem.GenerateKeyPair(d, z);
+            var scalarKeys = kem.ImportSeed(d, z);
             using var scalarSecretPinned = scalarKeys.SecretKey;
             var scalarSecret = scalarSecretPinned.Read().AsSpan(0, kem.SecretKeyBytes).ToArray();
             var scalarEncapsulation = kem.EncapsulateDeterministic(scalarKeys.PublicKey, m);
@@ -159,7 +159,7 @@ public class MLKemSimdTests
             var scalarSharedDecapsulated = scalarShared.Read().AsSpan(0, kem.SharedSecretBytes).ToArray();
 
             MLKem.SimdExecutionMode = MLKem.SimdMode.ForceEnabled;
-            var simdKeys = kem.GenerateKeyPair(d, z);
+            var simdKeys = kem.ImportSeed(d, z);
             using var simdSecretPinned = simdKeys.SecretKey;
             var simdSecret = simdSecretPinned.Read().AsSpan(0, kem.SecretKeyBytes).ToArray();
             var simdEncapsulation = kem.EncapsulateDeterministic(simdKeys.PublicKey, m);

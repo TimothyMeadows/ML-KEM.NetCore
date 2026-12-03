@@ -1,5 +1,4 @@
 using System.Text.Json;
-using PinnedMemory;
 
 namespace MLKEM.NetCore.Tests;
 
@@ -74,12 +73,12 @@ public class SecretCleanupTests
                 throw fault;
             }
             expected = source.ToArray(); // These are deterministic public test fixtures.
-            return new PinnedMemory<byte>(source, zero: false, locked: true);
+            return new PinnedSecret(source);
         });
 
-        PinnedMemory<byte> Run() => operation switch
+        PinnedSecret Run() => operation switch
         {
-            Operation.KeyGeneration => kem.GenerateKeyPair(new byte[32], new byte[32]).SecretKey,
+            Operation.KeyGeneration => kem.ImportSeed(new byte[32], new byte[32]).SecretKey,
             Operation.Encapsulation => kem.EncapsulateDeterministic(ek, new byte[32]).SharedSecret,
             Operation.Decapsulation => kem.Decapsulate(dk, ciphertext),
             _ => throw new ArgumentOutOfRangeException(nameof(operation))

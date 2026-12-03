@@ -80,10 +80,10 @@ static void RunTiming(string csv, int count)
         var d = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
         var z = Enumerable.Range(32, 32).Select(i => (byte)i).ToArray();
         var m = Enumerable.Range(64, 32).Select(i => (byte)i).ToArray();
-        var keys = kem.GenerateKeyPair(d, z);
+        var keys = kem.ImportSeed(d, z);
         using var primary = keys.SecretKey;
         d[0] ^= 1;
-        using var alternate = kem.GenerateKeyPair(d, z).SecretKey;
+        using var alternate = kem.ImportSeed(d, z).SecretKey;
         var primaryKey = primary.Read().AsSpan(0, kem.SecretKeyBytes).ToArray();
         var alternateKey = primaryKey.ToArray();
         try
