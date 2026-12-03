@@ -13,6 +13,12 @@ dotnet --info > "$evidence/dotnet-info.txt"
 dotnet build tools/MLKem.Validation -c Release -m:1 -p:UseSharedCompilation=false
 harness=tools/MLKem.Validation/bin/Release/net8.0/MLKem.Validation.dll
 
+# Clear the listings so the JIT cannot append sections from earlier runs.
+for listing in fullopts default-tiers scalar-fullopts fixed-time-equals; do
+    : > "$evidence/$listing.asm"
+done
+unset DOTNET_TieredCompilation DOTNET_TieredPGO DOTNET_EnableHWIntrinsic DOTNET_ReadyToRun DOTNET_JitStdOutFile
+
 export DOTNET_JitDisasm='*'
 export DOTNET_JitDisasmAssemblies=ML-KEM.NetCore
 env DOTNET_TieredCompilation=0 DOTNET_JitStdOutFile="$evidence/fullopts.asm" \
