@@ -7,10 +7,11 @@
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <PackageId>ML-KEM.NetCore</PackageId>
     <Title>ML-KEM.NetCore</Title>
-    <Version>1.0.0</Version>
+    <Version>2.0.0</Version>
     <Authors>Timothy D Meadows II</Authors>
     <Product>ML-KEM.NetCore</Product>
-    <Copyright>ML-KEM.NetCore is a pure managed .NET implementation of the NIST-standardized ML-KEM (Kyber) post-quantum key encapsulation mechanism.</Copyright>
+    <Description>Managed .NET 8 implementation of FIPS 203 ML-KEM.</Description>
+    <Copyright>Copyright © Timothy D Meadows II</Copyright>
     <PackageProjectUrl>https://github.com/TimothyMeadows/ML-KEM.NetCore</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/TimothyMeadows/ML-KEM.NetCore</RepositoryUrl>

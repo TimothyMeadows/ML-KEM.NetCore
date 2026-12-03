@@ -1,6 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
-using System.Numerics;
 using MLKEM.NetCore;
 
 namespace MLKEM.NetCore.Tests;
@@ -105,7 +103,7 @@ public class MLKemTests
     }
 
     [Fact]
-    public void Rfc9936StyleKnownVector_MLKEM512()
+    public void Fips203IndependentAnchor_MLKEM512()
     {
         var kem = new MLKem(MLKemParameterSet.MLKem512);
         var d = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
@@ -123,10 +121,10 @@ public class MLKemTests
                 using var ss2Pinned = kem.Decapsulate(sk, encapsulation.CipherText);
                 var ss2 = ss2Pinned.Read().AsSpan(0, kem.SharedSecretBytes).ToArray();
 
-                Assert.Equal("AEFB3F3D06D04774C8F6510981BEE9F325BDD3BDCD03E71CFC07B02AD2A4EB1C", ToHex(Sha256(keyPair.PublicKey)));
-                Assert.Equal("F131A046C5AF2AAE65152923A5A4A4681D7892382143350176EF825D843CCB0A", ToHex(Sha256(sk)));
-                Assert.Equal("B81D92411CA9CA3308F7EB7512F31FDEA645F3F8A496C561A673C2397D2F2B98", ToHex(Sha256(encapsulation.CipherText)));
-                Assert.Equal("0C9DD2E29023B2DAB3F6912F09E2195AAE805F59B8B6DCD8ED79BD26F312D61F", ToHex(ss1));
+                Assert.Equal("3AE268DCCC5456AC0D0F9B39257DC48FE081383B97C400512D712B739762DAEE", Convert.ToHexString(Sha256(keyPair.PublicKey)));
+                Assert.Equal("17FB29B8C4BAF74FB81EEA15FFD583B3E37F5A5B8DCF6DB96C72C3B3751D6F17", Convert.ToHexString(Sha256(sk)));
+                Assert.Equal("81EFE667826848514DCAE46FC10CFD34F7B95ED6900E094F727C9E7CCCC34DF2", Convert.ToHexString(Sha256(encapsulation.CipherText)));
+                Assert.Equal("14CACE3E48771B316676AFAD2CFCFE8488DAAA4FAD954E57236CAA3F24A42CF7", Convert.ToHexString(ss1));
                 Assert.Equal(ss1, ss2);
             }
         }
@@ -134,15 +132,6 @@ public class MLKemTests
 
     private static byte[] Sha256(byte[] input) => SHA256.HashData(input);
 
-    private static string ToHex(byte[] data)
-    {
-        var sb = new StringBuilder(data.Length * 2);
-        foreach (var b in data)
-        {
-            sb.Append(b.ToString("X2"));
-        }
-        return sb.ToString();
-    }
 }
 
 
@@ -186,29 +175,6 @@ public class MLKemSimdTests
             Assert.Equal(scalarSharedSecret, scalarSharedDecapsulated);
             Assert.Equal(simdSharedSecret, simdSharedDecapsulated);
             Assert.Equal(scalarSharedDecapsulated, simdSharedDecapsulated);
-        }
-        finally
-        {
-            MLKem.SimdExecutionMode = originalMode;
-        }
-    }
-
-    [Fact]
-    public void ReportsPolyArithmeticSpeedupEstimate()
-    {
-        var originalMode = MLKem.SimdExecutionMode;
-        try
-        {
-            MLKem.SimdExecutionMode = MLKem.SimdMode.Auto;
-            var speedup = MLKem.EstimatePolyArithmeticSpeedup(20_000);
-            Console.WriteLine($"Estimated SIMD speedup (poly add/sub): {speedup:F3}x");
-
-            Assert.True(double.IsFinite(speedup));
-            Assert.True(speedup > 0);
-            if (Vector.IsHardwareAccelerated)
-            {
-                Assert.True(speedup > 0.2);
-            }
         }
         finally
         {

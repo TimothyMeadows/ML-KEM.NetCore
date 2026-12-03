@@ -1,0 +1,74 @@
+name: ML-KEM validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  correctness:
+    name: Release correctness (${{ matrix.os }}, ${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        mode: [default, scalar]
+        include:
+          - mode: default
+            hw_intrinsics: '1'
+          - mode: scalar
+            hw_intrinsics: '0'
+    runs-on: ${{ matrix.os }}
+    env:
+      DOTNET_EnableHWIntrinsic: ${{ matrix.hw_intrinsics }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet --info
+      - run: dotnet restore MLKEM.sln
+      - run: dotnet test MLKEM.sln -c Release --no-restore --logger trx --results-directory artifacts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tests-${{ matrix.os }}-${{ matrix.mode }}
+          path: artifacts/*.trx
+
+  interoperability:
+    name: OpenSSL 3.5.7 interoperability
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build the pinned upstream OpenSSL release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=openssl-3.5.7.tar.gz
+          curl -fsSL --retry 3 "https://github.com/openssl/openssl/releases/download/openssl-3.5.7/$archive" -o "$archive"
+          printf '%s  %s\n' a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8 "$archive" | sha256sum --check --strict
+          tar -xzf "$archive"
+          cd openssl-3.5.7
+          ./Configure --prefix="$RUNNER_TEMP/openssl" no-shared no-tests
+          make -j"$(nproc)"
+          make install_sw
+      - run: dotnet build tools/MLKem.Validation -c Release
+      - name: Check OpenSSL against ACVP and run two-way interoperability
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p artifacts
+          python3 tools/openssl_interop.py tools/MLKem.Validation/bin/Release/net8.0/MLKem.Validation.dll \
+            --openssl "$RUNNER_TEMP/openssl/bin/openssl" | tee artifacts/openssl.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openssl-interoperability
+          path: artifacts/openssl.txt

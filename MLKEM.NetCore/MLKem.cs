@@ -1,9 +1,12 @@
 using System.Security.Cryptography;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using PinnedMemory;
 
 namespace MLKEM.NetCore;
 
+/// <summary>Identifies a FIPS 203 ML-KEM parameter set.</summary>
 public enum MLKemParameterSet
 {
     MLKem512,
@@ -20,6 +23,7 @@ public sealed class SecureKeyPair
     }
 
     public byte[] PublicKey { get; }
+    /// <summary>The expanded decapsulation key. The caller owns this buffer and must dispose it.</summary>
     public PinnedMemory<byte> SecretKey { get; }
 }
 
@@ -32,13 +36,15 @@ public sealed class EncapsulationResult
     }
 
     public byte[] CipherText { get; }
+    /// <summary>The 32-byte shared secret. The caller owns this buffer and must dispose it.</summary>
     public PinnedMemory<byte> SharedSecret { get; }
 }
 
+/// <summary>Performs FIPS 203 key generation, encapsulation and decapsulation.</summary>
 public sealed class MLKem
 {
-    private const int N = 256;
-    private const int Q = 3329;
+    private const int N = Polynomial.N;
+    private const int Q = Polynomial.Q;
 
     internal enum SimdMode
     {
@@ -50,9 +56,17 @@ public sealed class MLKem
     internal static SimdMode SimdExecutionMode { get; set; } = SimdMode.Auto;
 
     private readonly Parameters _p;
+    private readonly Func<byte[], PinnedMemory<byte>> _pin;
 
     public MLKem(MLKemParameterSet parameterSet)
+        : this(parameterSet, static source => new PinnedMemory<byte>(source, zero: false, locked: true))
     {
+    }
+
+    // Allows tests to observe the actual source and simulate a pin failure.
+    internal MLKem(MLKemParameterSet parameterSet, Func<byte[], PinnedMemory<byte>> pin)
+    {
+        _pin = pin;
         _p = parameterSet switch
         {
             MLKemParameterSet.MLKem512 => new Parameters(2, 3, 2, 10, 4),
@@ -63,823 +77,468 @@ public sealed class MLKem
     }
 
     public int PublicKeyBytes => (_p.K * 384) + 32;
+    /// <summary>The size of the expanded decapsulation key, in bytes.</summary>
     public int SecretKeyBytes => (_p.K * 384) + PublicKeyBytes + 64;
     public int CipherTextBytes => (_p.K * 32 * _p.Du) + (32 * _p.Dv);
     public int SharedSecretBytes => 32;
 
+    /// <summary>Generates an encapsulation key and an expanded decapsulation key using fresh randomness.</summary>
     public SecureKeyPair GenerateKeyPair()
     {
-        Span<byte> d = stackalloc byte[32];
-        Span<byte> z = stackalloc byte[32];
-        RandomNumberGenerator.Fill(d);
-        RandomNumberGenerator.Fill(z);
-        return GenerateKeyPair(d, z);
+        Span<byte> seeds = stackalloc byte[64];
+        try
+        {
+            RandomNumberGenerator.Fill(seeds);
+            return GenerateKeyPair(seeds[..32], seeds[32..]);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seeds);
+        }
     }
 
+    /// <summary>Expands the caller's two 32-byte FIPS 203 seeds into a key pair.</summary>
+    /// <remarks>For seed import and testing. Keep both seeds private and use independent uniform randomness when generating them.</remarks>
     public SecureKeyPair GenerateKeyPair(ReadOnlySpan<byte> d, ReadOnlySpan<byte> z)
     {
-        if (d.Length != 32 || z.Length != 32)
-        {
-            throw new ArgumentException("d and z must be 32 bytes each.");
-        }
-
-        var kpkeKeyPair = KpkeKeyGen(d);
-        var ek = kpkeKeyPair.PublicKey;
-        var dkPke = kpkeKeyPair.SecretKey;
-        var hEk = Sha3_256(ek);
-
-        var dk = new byte[SecretKeyBytes];
-        Buffer.BlockCopy(dkPke, 0, dk, 0, dkPke.Length);
-        Buffer.BlockCopy(ek, 0, dk, dkPke.Length, ek.Length);
-        Buffer.BlockCopy(hEk, 0, dk, dkPke.Length + ek.Length, 32);
-        z.CopyTo(dk.AsSpan(dkPke.Length + ek.Length + 32));
-
-        var pinnedSecretKey = new PinnedMemory<byte>(dk, zero: false, locked: true);
-        CryptographicOperations.ZeroMemory(dk);
-        return new SecureKeyPair(ek, pinnedSecretKey);
-    }
-
-    public EncapsulationResult Encapsulate(ReadOnlySpan<byte> publicKey)
-    {
-        Span<byte> m = stackalloc byte[32];
-        RandomNumberGenerator.Fill(m);
-        return EncapsulateDeterministic(publicKey, m);
-    }
-
-    public EncapsulationResult EncapsulateDeterministic(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> m)
-    {
-        if (publicKey.Length != PublicKeyBytes)
-        {
-            throw new ArgumentException($"publicKey must be {PublicKeyBytes} bytes.");
-        }
-
-        if (m.Length != 32)
-        {
-            throw new ArgumentException("m must be 32 bytes.");
-        }
-
-        var hEk = Sha3_256(publicKey);
-        Span<byte> gIn = stackalloc byte[64];
-        m.CopyTo(gIn);
-        hEk.CopyTo(gIn[32..]);
-        var gOut = Sha3_512(gIn);
-        var kBar = gOut.AsSpan(0, 32).ToArray();
-        var r = gOut.AsSpan(32, 32).ToArray();
-
-        var c = KpkeEncrypt(publicKey, m, r);
-        var hC = Sha3_256(c);
-
-        Span<byte> kdfIn = stackalloc byte[64];
-        kBar.CopyTo(kdfIn);
-        hC.CopyTo(kdfIn[32..]);
-        var ss = Shake256(kdfIn, 32);
-        var pinnedSharedSecret = new PinnedMemory<byte>(ss, zero: false, locked: true);
-        CryptographicOperations.ZeroMemory(ss);
-
-        return new EncapsulationResult(c, pinnedSharedSecret);
-    }
-
-    public PinnedMemory<byte> Decapsulate(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> cipherText)
-    {
-        if (secretKey.Length != SecretKeyBytes)
-        {
-            throw new ArgumentException($"secretKey must be {SecretKeyBytes} bytes.");
-        }
-
-        if (cipherText.Length != CipherTextBytes)
-        {
-            throw new ArgumentException($"cipherText must be {CipherTextBytes} bytes.");
-        }
-
-        var dkPkeLen = _p.K * 384;
-        var ekLen = PublicKeyBytes;
-
-        var dkPke = secretKey[..dkPkeLen].ToArray();
-        var ek = secretKey.Slice(dkPkeLen, ekLen).ToArray();
-        var hEk = secretKey.Slice(dkPkeLen + ekLen, 32);
-        var z = secretKey[(dkPkeLen + ekLen + 32)..].ToArray();
-
-        var mPrime = KpkeDecrypt(dkPke, cipherText);
-
-        Span<byte> gIn = stackalloc byte[64];
-        mPrime.CopyTo(gIn);
-        hEk.CopyTo(gIn[32..]);
-        var gOut = Sha3_512(gIn);
-        var kPrime = gOut.AsSpan(0, 32).ToArray();
-        var rPrime = gOut.AsSpan(32, 32).ToArray();
-
-        var cPrime = KpkeEncrypt(ek, mPrime, rPrime);
-        var isValid = CryptographicOperations.FixedTimeEquals(cPrime, cipherText);
-
-        var hC = Sha3_256(cipherText);
-        Span<byte> kdfIn = stackalloc byte[64];
-        (isValid ? kPrime : z).CopyTo(kdfIn);
-        hC.CopyTo(kdfIn[32..]);
-        var sharedSecret = Shake256(kdfIn, 32);
-
-        CryptographicOperations.ZeroMemory(dkPke);
-        CryptographicOperations.ZeroMemory(ek);
-        CryptographicOperations.ZeroMemory(mPrime);
-        CryptographicOperations.ZeroMemory(kPrime);
-        CryptographicOperations.ZeroMemory(rPrime);
-        CryptographicOperations.ZeroMemory(cPrime);
-        CryptographicOperations.ZeroMemory(z);
-
-        var pinnedSharedSecret = new PinnedMemory<byte>(sharedSecret, zero: false, locked: true);
-        CryptographicOperations.ZeroMemory(sharedSecret);
-        return pinnedSharedSecret;
-    }
-
-    private KpkeKeyPair KpkeKeyGen(ReadOnlySpan<byte> d)
-    {
-        Span<byte> gIn = stackalloc byte[33];
-        d.CopyTo(gIn);
-        gIn[32] = (byte)_p.K;
-
-        var gOut = Sha3_512(gIn);
-        var rho = gOut.AsSpan(0, 32).ToArray();
-        var sigma = gOut.AsSpan(32, 32).ToArray();
-
-        var a = GenerateMatrix(rho, transpose: false);
-
-        byte nonce = 0;
-        var s = new short[_p.K][];
-        var e = new short[_p.K][];
-
-        for (var i = 0; i < _p.K; i++)
-        {
-            s[i] = SamplePolyCbd(Prf(sigma, nonce++, 64 * _p.Eta1), _p.Eta1);
-        }
-
-        for (var i = 0; i < _p.K; i++)
-        {
-            e[i] = SamplePolyCbd(Prf(sigma, nonce++, 64 * _p.Eta1), _p.Eta1);
-        }
-
-        var t = new short[_p.K][];
-        for (var i = 0; i < _p.K; i++)
-        {
-            var acc = new short[N];
-            for (var j = 0; j < _p.K; j++)
-            {
-                PolyAddInPlace(acc, PolyMul(a[i][j], s[j]));
-            }
-            PolyAddInPlace(acc, e[i]);
-            t[i] = acc;
-        }
+        RequireLength(d, 32, nameof(d));
+        RequireLength(z, 32, nameof(z));
 
         var ek = new byte[PublicKeyBytes];
-        PackVector12(t, ek.AsSpan(0, _p.K * 384));
-        rho.CopyTo(ek.AsSpan(_p.K * 384));
+        var dk = new byte[SecretKeyBytes];
+        PinnedMemory<byte>? pinned = null;
+        try
+        {
+            KpkeKeyGen(d, ek, dk.AsSpan(0, PkeKeyBytes));
+            ek.CopyTo(dk.AsSpan(PkeKeyBytes));
+            Keccak.Hash(ek, 136, dk.AsSpan(PkeKeyBytes + PublicKeyBytes, 32), 0x06);
+            z.CopyTo(dk.AsSpan(SecretKeyBytes - 32));
 
-        var dkPke = new byte[_p.K * 384];
-        PackVector12(s, dkPke);
-
-        return new KpkeKeyPair(ek, dkPke);
+            pinned = _pin(dk);
+            var result = new SecureKeyPair(ek, pinned);
+            pinned = null; // Ownership transfers to the result.
+            return result;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(dk);
+            pinned?.Dispose();
+        }
     }
 
-    private byte[] KpkeEncrypt(ReadOnlySpan<byte> ek, ReadOnlySpan<byte> message, ReadOnlySpan<byte> randomness)
+    /// <summary>Generates a ciphertext and shared secret using fresh randomness.</summary>
+    public EncapsulationResult Encapsulate(ReadOnlySpan<byte> publicKey)
     {
-        var t = UnpackVector12(ek[..(_p.K * 384)], _p.K);
-        var rho = ek[(_p.K * 384)..(_p.K * 384 + 32)].ToArray();
-
-        var aT = GenerateMatrix(rho, transpose: true);
-
-        byte nonce = 0;
-        var r = new short[_p.K][];
-        var e1 = new short[_p.K][];
-        for (var i = 0; i < _p.K; i++)
+        Span<byte> message = stackalloc byte[32];
+        try
         {
-            r[i] = SamplePolyCbd(Prf(randomness, nonce++, 64 * _p.Eta1), _p.Eta1);
+            RandomNumberGenerator.Fill(message);
+            return EncapsulateDeterministic(publicKey, message);
         }
-        for (var i = 0; i < _p.K; i++)
+        finally
         {
-            e1[i] = SamplePolyCbd(Prf(randomness, nonce++, 64 * _p.Eta2), _p.Eta2);
+            CryptographicOperations.ZeroMemory(message);
         }
+    }
 
-        var e2 = SamplePolyCbd(Prf(randomness, nonce++, 64 * _p.Eta2), _p.Eta2);
+    /// <summary>Encapsulates using a caller-provided 32-byte FIPS 203 message.</summary>
+    /// <remarks>For testing or protocols that supply fresh, private, uniform randomness. Do not reuse the message.</remarks>
+    public EncapsulationResult EncapsulateDeterministic(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> m)
+    {
+        RequireLength(publicKey, PublicKeyBytes, nameof(publicKey));
+        RequireLength(m, 32, nameof(m));
 
-        var u = new short[_p.K][];
-        for (var i = 0; i < _p.K; i++)
+        // Use the same key bytes for validation, hashing and encryption.
+        Span<byte> ek = stackalloc byte[PublicKeyBytes];
+        publicKey.CopyTo(ek);
+        CheckEncapsulationKey(ek[..PkeKeyBytes]);
+
+        Span<byte> gInput = stackalloc byte[64];
+        Span<byte> gOutput = stackalloc byte[64];
+        var key = new byte[32];
+        PinnedMemory<byte>? pinned = null;
+        try
         {
-            var acc = new short[N];
+            m.CopyTo(gInput);
+            Keccak.Hash(ek, 136, gInput[32..], 0x06);
+            Keccak.Hash(gInput, 72, gOutput, 0x06);
+            var ciphertext = new byte[CipherTextBytes];
+            KpkeEncrypt(ek, gInput[..32], gOutput[32..], ciphertext);
+
+            gOutput[..32].CopyTo(key);
+            pinned = _pin(key);
+            var result = new EncapsulationResult(ciphertext, pinned);
+            pinned = null;
+            return result;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(gInput);
+            CryptographicOperations.ZeroMemory(gOutput);
+            CryptographicOperations.ZeroMemory(key);
+            pinned?.Dispose();
+        }
+    }
+
+    /// <summary>Decapsulates a ciphertext with an expanded FIPS 203 decapsulation key.</summary>
+    /// <remarks>Returns an implicit-rejection key for an invalid ciphertext of the correct size. Dispose the returned buffer.</remarks>
+    public PinnedMemory<byte> Decapsulate(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> cipherText)
+    {
+        RequireLength(secretKey, SecretKeyBytes, nameof(secretKey));
+        RequireLength(cipherText, CipherTextBytes, nameof(cipherText));
+
+        Span<byte> dk = stackalloc byte[SecretKeyBytes];
+        Span<byte> ciphertext = stackalloc byte[CipherTextBytes];
+        Span<byte> gInput = stackalloc byte[64];
+        Span<byte> gOutput = stackalloc byte[64];
+        Span<byte> jInput = stackalloc byte[32 + CipherTextBytes];
+        Span<byte> reencryption = stackalloc byte[CipherTextBytes];
+        var key = new byte[32];
+        try
+        {
+            secretKey.CopyTo(dk);
+            cipherText.CopyTo(ciphertext);
+            var ek = dk.Slice(PkeKeyBytes, PublicKeyBytes);
+            var storedHash = dk.Slice(PkeKeyBytes + PublicKeyBytes, 32);
+            Span<byte> embeddedHash = stackalloc byte[32];
+            Keccak.Hash(ek, 136, embeddedHash, 0x06);
+            if (!CryptographicOperations.FixedTimeEquals(embeddedHash, storedHash))
+            {
+                throw new ArgumentException("The embedded encapsulation key hash does not match.", nameof(secretKey));
+            }
+
+            KpkeDecrypt(dk[..PkeKeyBytes], ciphertext, gInput[..32]);
+            storedHash.CopyTo(gInput[32..]);
+            Keccak.Hash(gInput, 72, gOutput, 0x06);
+
+            dk[^32..].CopyTo(jInput);
+            ciphertext.CopyTo(jInput[32..]);
+            Keccak.Hash(jInput, 136, key, 0x1F);
+            KpkeEncrypt(ek, gInput[..32], gOutput[32..], reencryption);
+            SelectSharedKey(key, gOutput[..32], CryptographicOperations.FixedTimeEquals(ciphertext, reencryption));
+
+            return _pin(key);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(dk);
+            CryptographicOperations.ZeroMemory(gInput);
+            CryptographicOperations.ZeroMemory(gOutput);
+            CryptographicOperations.ZeroMemory(jInput);
+            CryptographicOperations.ZeroMemory(reencryption);
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    private int PkeKeyBytes => _p.K * 384;
+
+    private static void RequireLength(ReadOnlySpan<byte> input, int length, string name)
+    {
+        if (input.Length != length)
+        {
+            throw new ArgumentException($"Must be {length} bytes.", name);
+        }
+    }
+
+    private static void SelectSharedKey(Span<byte> rejection, ReadOnlySpan<byte> success, bool match)
+    {
+        // FixedTimeEquals produces a canonical Boolean. Read its low bit without a branch.
+        var mask = -(Unsafe.BitCast<bool, byte>(match) & 1);
+        for (var i = 0; i < 32; i++)
+        {
+            rejection[i] ^= (byte)(mask & (rejection[i] ^ success[i]));
+        }
+    }
+
+    private static void CheckEncapsulationKey(ReadOnlySpan<byte> encoded)
+    {
+        // Coefficients and control flow here depend only on public input.
+        for (var i = 0; i < encoded.Length; i += 3)
+        {
+            DecodePair(encoded[i..], out var first, out var second);
+            if (first >= Q || second >= Q)
+            {
+                throw new ArgumentException("A polynomial coefficient is outside the canonical range.", "publicKey");
+            }
+        }
+    }
+
+    private void KpkeKeyGen(ReadOnlySpan<byte> d, Span<byte> ek, Span<byte> dkPke)
+    {
+        Span<byte> seed = stackalloc byte[33];
+        Span<byte> expanded = stackalloc byte[64];
+        Span<short> s = stackalloc short[_p.K * N];
+        Span<short> t = stackalloc short[N];
+        Span<short> a = stackalloc short[N];
+        try
+        {
+            d.CopyTo(seed);
+            seed[32] = (byte)_p.K;
+            Keccak.Hash(seed, 72, expanded, 0x06);
+            var rho = expanded[..32];
+            var sigma = expanded[32..];
+
+            for (var i = 0; i < _p.K; i++)
+            {
+                var shat = s.Slice(i * N, N);
+                SamplePolyCbd(sigma, (byte)i, _p.Eta1, shat);
+                Polynomial.ForwardNtt(shat);
+                PackPoly12(shat, dkPke.Slice(i * 384, 384));
+            }
+
+            for (var i = 0; i < _p.K; i++)
+            {
+                // Start the accumulator at ehat[i].
+                SamplePolyCbd(sigma, (byte)(_p.K + i), _p.Eta1, t);
+                Polynomial.ForwardNtt(t);
+                for (var j = 0; j < _p.K; j++)
+                {
+                    SampleMatrixEntry(rho, i, j, a);
+                    Polynomial.MultiplyAddNtt(t, a, s.Slice(j * N, N));
+                }
+                PackPoly12(t, ek.Slice(i * 384, 384));
+            }
+            rho.CopyTo(ek[PkeKeyBytes..]);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+            CryptographicOperations.ZeroMemory(expanded);
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(s));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(t));
+        }
+    }
+
+    private void KpkeEncrypt(ReadOnlySpan<byte> ek, ReadOnlySpan<byte> message, ReadOnlySpan<byte> randomness,
+        Span<byte> ciphertext)
+    {
+        var rho = ek[PkeKeyBytes..];
+        Span<short> r = stackalloc short[_p.K * N];
+        Span<short> accumulator = stackalloc short[N];
+        Span<short> term = stackalloc short[N];
+        var useSimd = ShouldUseSimd();
+        try
+        {
             for (var j = 0; j < _p.K; j++)
             {
-                PolyAddInPlace(acc, PolyMul(aT[i][j], r[j]));
+                var rhat = r.Slice(j * N, N);
+                SamplePolyCbd(randomness, (byte)j, _p.Eta1, rhat);
+                Polynomial.ForwardNtt(rhat);
             }
-            PolyAddInPlace(acc, e1[i]);
-            u[i] = acc;
-        }
 
-        var v = new short[N];
-        for (var j = 0; j < _p.K; j++)
-        {
-            PolyAddInPlace(v, PolyMul(t[j], r[j]));
-        }
-        PolyAddInPlace(v, e2);
-        PolyAddInPlace(v, MessageToPoly(message));
+            var uBytes = 32 * _p.Du;
+            for (var i = 0; i < _p.K; i++)
+            {
+                accumulator.Clear();
+                for (var j = 0; j < _p.K; j++)
+                {
+                    SampleMatrixEntry(rho, j, i, term); // A transpose
+                    Polynomial.MultiplyAddNtt(accumulator, term, r.Slice(j * N, N));
+                }
+                Polynomial.InverseNtt(accumulator);
+                SamplePolyCbd(randomness, (byte)(_p.K + i), _p.Eta2, term);
+                Polynomial.Add(accumulator, term, useSimd);
+                PackCompressedPoly(accumulator, _p.Du, ciphertext.Slice(i * uBytes, uBytes));
+            }
 
-        var c = new byte[CipherTextBytes];
-        PackCompressedVector(u, _p.Du, c.AsSpan(0, _p.K * 32 * _p.Du));
-        PackCompressedPoly(v, _p.Dv, c.AsSpan(_p.K * 32 * _p.Du));
-        return c;
-    }
-
-    private byte[] KpkeDecrypt(ReadOnlySpan<byte> dkPke, ReadOnlySpan<byte> c)
-    {
-        var s = UnpackVector12(dkPke, _p.K);
-        var u = UnpackCompressedVector(c[..(_p.K * 32 * _p.Du)], _p.K, _p.Du);
-        var v = UnpackCompressedPoly(c[(_p.K * 32 * _p.Du)..], _p.Dv);
-
-        var w = v.ToArray();
-        for (var i = 0; i < _p.K; i++)
-        {
-            PolySubInPlace(w, PolyMul(s[i], u[i]));
-        }
-
-        return PolyToMessage(w);
-    }
-
-    private short[][][] GenerateMatrix(ReadOnlySpan<byte> rho, bool transpose)
-    {
-        var matrix = new short[_p.K][][];
-        Span<byte> inBuf = stackalloc byte[34];
-        rho.CopyTo(inBuf);
-
-        for (var i = 0; i < _p.K; i++)
-        {
-            matrix[i] = new short[_p.K][];
+            accumulator.Clear();
             for (var j = 0; j < _p.K; j++)
             {
-                var x = transpose ? j : i;
-                var y = transpose ? i : j;
-                inBuf[32] = (byte)x;
-                inBuf[33] = (byte)y;
-                matrix[i][j] = RejectionSampleFromShake128(inBuf, N);
+                UnpackPoly12(ek.Slice(j * 384, 384), term);
+                Polynomial.MultiplyAddNtt(accumulator, term, r.Slice(j * N, N));
             }
-        }
-        return matrix;
-    }
-
-    private static short[] RejectionSampleFromShake128(ReadOnlySpan<byte> shakeInput, int count)
-    {
-        var outPoly = new short[count];
-        var outputLength = 672;
-
-        while (true)
-        {
-            var bytes = Shake128(shakeInput, outputLength);
-            if (TryRejectionSample(bytes, outPoly))
+            Polynomial.InverseNtt(accumulator);
+            SamplePolyCbd(randomness, (byte)(2 * _p.K), _p.Eta2, term);
+            Polynomial.Add(accumulator, term, useSimd);
+            for (var i = 0; i < N; i++)
             {
-                return outPoly;
+                term[i] = (short)(GetBit(message, i) * ((Q + 1) / 2));
             }
-
-            outputLength += 168;
+            Polynomial.Add(accumulator, term, useSimd);
+            PackCompressedPoly(accumulator, _p.Dv, ciphertext[(_p.K * uBytes)..]);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(r));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(accumulator));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(term));
         }
     }
 
-    private static bool TryRejectionSample(ReadOnlySpan<byte> bytes, Span<short> outPoly)
+    private void KpkeDecrypt(ReadOnlySpan<byte> dkPke, ReadOnlySpan<byte> ciphertext, Span<byte> message)
+    {
+        Span<short> accumulator = stackalloc short[N];
+        Span<short> shat = stackalloc short[N];
+        Span<short> term = stackalloc short[N];
+        try
+        {
+            accumulator.Clear();
+            var uBytes = 32 * _p.Du;
+            for (var i = 0; i < _p.K; i++)
+            {
+                UnpackPoly12(dkPke.Slice(i * 384, 384), shat);
+                UnpackCompressedPoly(ciphertext.Slice(i * uBytes, uBytes), _p.Du, term);
+                Polynomial.ForwardNtt(term);
+                Polynomial.MultiplyAddNtt(accumulator, shat, term);
+            }
+
+            Polynomial.InverseNtt(accumulator);
+            UnpackCompressedPoly(ciphertext[(_p.K * uBytes)..], _p.Dv, term);
+            message.Clear();
+            for (var i = 0; i < N; i++)
+            {
+                var coefficient = Polynomial.Normalize(term[i] - accumulator[i]);
+                message[i / 8] |= (byte)(Compress(coefficient, 1) << (i % 8));
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(accumulator));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(shat));
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(term));
+        }
+    }
+
+    private static void SampleMatrixEntry(ReadOnlySpan<byte> rho, int row, int column, Span<short> polynomial)
+    {
+        Span<byte> input = stackalloc byte[34];
+        rho.CopyTo(input);
+        input[32] = (byte)column;
+        input[33] = (byte)row;
+
+        // Sampling consumes a public seed. Extend the prefix if it has too few accepted candidates.
+        Span<byte> firstBlocks = stackalloc byte[672];
+        Keccak.Hash(input, 168, firstBlocks, 0x1F);
+        if (TryRejectionSample(firstBlocks, polynomial))
+        {
+            return;
+        }
+        for (var length = 840; ; length += 168)
+        {
+            var bytes = new byte[length];
+            Keccak.Hash(input, 168, bytes, 0x1F);
+            if (TryRejectionSample(bytes, polynomial))
+            {
+                return;
+            }
+        }
+    }
+
+    private static bool TryRejectionSample(ReadOnlySpan<byte> bytes, Span<short> polynomial)
     {
         var pos = 0;
-        for (var i = 0; i + 2 < bytes.Length && pos < outPoly.Length; i += 3)
+        for (var i = 0; i + 2 < bytes.Length && pos < polynomial.Length; i += 3)
         {
-            var d1 = bytes[i] | ((bytes[i + 1] & 0x0F) << 8);
-            var d2 = (bytes[i + 1] >> 4) | (bytes[i + 2] << 4);
-
-            if (d1 < Q)
+            DecodePair(bytes[i..], out var first, out var second);
+            if (first < Q)
             {
-                outPoly[pos++] = (short)d1;
+                polynomial[pos++] = (short)first;
             }
-            if (pos < outPoly.Length && d2 < Q)
+            if (pos < polynomial.Length && second < Q)
             {
-                outPoly[pos++] = (short)d2;
+                polynomial[pos++] = (short)second;
             }
         }
-
-        return pos == outPoly.Length;
+        return pos == polynomial.Length;
     }
 
-    private static short[] SamplePolyCbd(ReadOnlySpan<byte> bytes, int eta)
-    {
-        var outPoly = new short[N];
-        var bitPos = 0;
-
-        for (var i = 0; i < N; i++)
-        {
-            var a = 0;
-            var b = 0;
-            for (var j = 0; j < eta; j++)
-            {
-                a += GetBit(bytes, bitPos++);
-            }
-            for (var j = 0; j < eta; j++)
-            {
-                b += GetBit(bytes, bitPos++);
-            }
-            outPoly[i] = Reduce(a - b);
-        }
-
-        return outPoly;
-    }
-
-    private static int GetBit(ReadOnlySpan<byte> buf, int bitPos)
-    {
-        var b = buf[bitPos / 8];
-        return (b >> (bitPos % 8)) & 1;
-    }
-
-    private static short[] MessageToPoly(ReadOnlySpan<byte> m)
-    {
-        var p = new short[N];
-        for (var i = 0; i < N; i++)
-        {
-            var bit = (m[i / 8] >> (i % 8)) & 1;
-            p[i] = bit == 1 ? (short)((Q + 1) / 2) : (short)0;
-        }
-        return p;
-    }
-
-    private static byte[] PolyToMessage(ReadOnlySpan<short> p)
-    {
-        var outBytes = new byte[32];
-        for (var i = 0; i < N; i++)
-        {
-            var t = ((((Reduce(p[i]) << 1) + Q / 2) / Q) & 1);
-            outBytes[i / 8] |= (byte)(t << (i % 8));
-        }
-        return outBytes;
-    }
-
-    private static void PackVector12(short[][] v, Span<byte> output)
-    {
-        for (var i = 0; i < v.Length; i++)
-        {
-            PackPoly12(v[i], output.Slice(i * 384, 384));
-        }
-    }
-
-    private static short[][] UnpackVector12(ReadOnlySpan<byte> bytes, int k)
-    {
-        var v = new short[k][];
-        for (var i = 0; i < k; i++)
-        {
-            v[i] = UnpackPoly12(bytes.Slice(i * 384, 384));
-        }
-        return v;
-    }
-
-    private static void PackPoly12(ReadOnlySpan<short> p, Span<byte> outBytes)
-    {
-        for (var i = 0; i < N / 2; i++)
-        {
-            var t0 = Reduce(p[2 * i]);
-            var t1 = Reduce(p[2 * i + 1]);
-            outBytes[3 * i] = (byte)t0;
-            outBytes[3 * i + 1] = (byte)((t0 >> 8) | (t1 << 4));
-            outBytes[3 * i + 2] = (byte)(t1 >> 4);
-        }
-    }
-
-    private static short[] UnpackPoly12(ReadOnlySpan<byte> bytes)
-    {
-        var p = new short[N];
-        for (var i = 0; i < N / 2; i++)
-        {
-            p[2 * i] = (short)(bytes[3 * i] | ((bytes[3 * i + 1] & 0x0F) << 8));
-            p[2 * i + 1] = (short)((bytes[3 * i + 1] >> 4) | (bytes[3 * i + 2] << 4));
-        }
-        return p;
-    }
-
-    private static void PackCompressedVector(short[][] v, int d, Span<byte> outBytes)
-    {
-        var polyBytes = 32 * d;
-        for (var i = 0; i < v.Length; i++)
-        {
-            PackCompressedPoly(v[i], d, outBytes.Slice(i * polyBytes, polyBytes));
-        }
-    }
-
-    private static short[][] UnpackCompressedVector(ReadOnlySpan<byte> bytes, int k, int d)
-    {
-        var v = new short[k][];
-        var polyBytes = 32 * d;
-        for (var i = 0; i < k; i++)
-        {
-            v[i] = UnpackCompressedPoly(bytes.Slice(i * polyBytes, polyBytes), d);
-        }
-        return v;
-    }
-
-    private static void PackCompressedPoly(ReadOnlySpan<short> p, int d, Span<byte> outBytes)
-    {
-        var mask = (1 << d) - 1;
-        var bitPos = 0;
-        outBytes.Clear();
-        for (var i = 0; i < N; i++)
-        {
-            var t = ((Reduce(p[i]) << d) + Q / 2) / Q;
-            t &= mask;
-            WriteBits(outBytes, bitPos, d, t);
-            bitPos += d;
-        }
-    }
-
-    private static short[] UnpackCompressedPoly(ReadOnlySpan<byte> bytes, int d)
-    {
-        var p = new short[N];
-        var bitPos = 0;
-        for (var i = 0; i < N; i++)
-        {
-            var t = ReadBits(bytes, bitPos, d);
-            p[i] = (short)((t * Q + (1 << (d - 1))) >> d);
-            bitPos += d;
-        }
-        return p;
-    }
-
-    private static void WriteBits(Span<byte> outBytes, int bitPos, int width, int value)
-    {
-        for (var i = 0; i < width; i++)
-        {
-            var bit = (value >> i) & 1;
-            var p = bitPos + i;
-            if (bit == 1)
-            {
-                outBytes[p / 8] |= (byte)(1 << (p % 8));
-            }
-        }
-    }
-
-    private static int ReadBits(ReadOnlySpan<byte> bytes, int bitPos, int width)
-    {
-        var value = 0;
-        for (var i = 0; i < width; i++)
-        {
-            var p = bitPos + i;
-            var bit = (bytes[p / 8] >> (p % 8)) & 1;
-            value |= bit << i;
-        }
-        return value;
-    }
-
-    private static short[] PolyMul(ReadOnlySpan<short> a, ReadOnlySpan<short> b)
-    {
-        Span<int> tmp = stackalloc int[N];
-        for (var i = 0; i < N; i++)
-        {
-            for (var j = 0; j < N; j++)
-            {
-                var prod = a[i] * b[j];
-                var idx = i + j;
-                if (idx < N)
-                {
-                    tmp[idx] += prod;
-                }
-                else
-                {
-                    tmp[idx - N] -= prod;
-                }
-            }
-        }
-
-        var outPoly = new short[N];
-        for (var i = 0; i < N; i++)
-        {
-            outPoly[i] = Reduce(tmp[i]);
-        }
-        return outPoly;
-    }
-
-    private static void PolyAddInPlace(short[] acc, ReadOnlySpan<short> b)
-    {
-        if (ShouldUseSimd())
-        {
-            PolyAddInPlaceVectorized(acc, b);
-            return;
-        }
-
-        PolyAddInPlaceScalar(acc, b);
-    }
-
-    private static void PolySubInPlace(short[] acc, ReadOnlySpan<short> b)
-    {
-        if (ShouldUseSimd())
-        {
-            PolySubInPlaceVectorized(acc, b);
-            return;
-        }
-
-        PolySubInPlaceScalar(acc, b);
-    }
-
-    internal static double EstimatePolyArithmeticSpeedup(int iterations = 25_000)
-    {
-        if (iterations <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(iterations));
-        }
-
-        var lhs = new short[N];
-        var rhs = new short[N];
-        for (var i = 0; i < N; i++)
-        {
-            lhs[i] = (short)((i * 17 + 13) % Q);
-            rhs[i] = (short)((i * 29 + 7) % Q);
-        }
-
-        var scalarMs = MeasurePolyArithmetic(iterations, lhs, rhs, useSimd: false);
-        var simdMs = MeasurePolyArithmetic(iterations, lhs, rhs, useSimd: true);
-        return scalarMs / simdMs;
-    }
-
-    private static bool ShouldUseSimd() => SimdExecutionMode switch
-    {
-        SimdMode.ForceEnabled => true,
-        SimdMode.ForceDisabled => false,
-        _ => Vector.IsHardwareAccelerated
-    };
-
-    private static double MeasurePolyArithmetic(int iterations, short[] lhs, short[] rhs, bool useSimd)
-    {
-        var acc = new short[N];
-        var sink = 0;
-
-        for (var i = 0; i < 1_000; i++)
-        {
-            Array.Copy(lhs, acc, N);
-            if (useSimd)
-            {
-                PolyAddInPlaceVectorized(acc, rhs);
-                PolySubInPlaceVectorized(acc, rhs);
-            }
-            else
-            {
-                PolyAddInPlaceScalar(acc, rhs);
-                PolySubInPlaceScalar(acc, rhs);
-            }
-            sink ^= acc[i % N];
-        }
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        for (var i = 0; i < iterations; i++)
-        {
-            Array.Copy(lhs, acc, N);
-            if (useSimd)
-            {
-                PolyAddInPlaceVectorized(acc, rhs);
-                PolySubInPlaceVectorized(acc, rhs);
-            }
-            else
-            {
-                PolyAddInPlaceScalar(acc, rhs);
-                PolySubInPlaceScalar(acc, rhs);
-            }
-            sink ^= acc[i % N];
-        }
-        sw.Stop();
-
-        if (sink == int.MinValue)
-        {
-            throw new InvalidOperationException("Unreachable guard to prevent benchmark dead-code elimination.");
-        }
-
-        return sw.Elapsed.TotalMilliseconds;
-    }
-
-    private static void PolyAddInPlaceVectorized(short[] acc, ReadOnlySpan<short> b)
-    {
-        var i = 0;
-        var width = Vector<short>.Count;
-        var limit = N - width;
-        Span<short> tmp = stackalloc short[Vector<short>.Count];
-
-        for (; i <= limit; i += width)
-        {
-            var sum = new Vector<short>(acc, i) + new Vector<short>(b.Slice(i, width));
-            sum.CopyTo(tmp);
-            for (var j = 0; j < width; j++)
-            {
-                var value = tmp[j];
-                acc[i + j] = (short)(value >= Q ? value - Q : value);
-            }
-        }
-
-        for (; i < N; i++)
-        {
-            var sum = acc[i] + b[i];
-            acc[i] = (short)(sum >= Q ? sum - Q : sum);
-        }
-    }
-
-    private static void PolySubInPlaceVectorized(short[] acc, ReadOnlySpan<short> b)
-    {
-        var i = 0;
-        var width = Vector<short>.Count;
-        var limit = N - width;
-        Span<short> tmp = stackalloc short[Vector<short>.Count];
-
-        for (; i <= limit; i += width)
-        {
-            var diff = new Vector<short>(acc, i) - new Vector<short>(b.Slice(i, width));
-            diff.CopyTo(tmp);
-            for (var j = 0; j < width; j++)
-            {
-                var value = tmp[j];
-                acc[i + j] = (short)(value < 0 ? value + Q : value);
-            }
-        }
-
-        for (; i < N; i++)
-        {
-            var diff = acc[i] - b[i];
-            acc[i] = (short)(diff < 0 ? diff + Q : diff);
-        }
-    }
-
-    private static void PolyAddInPlaceScalar(short[] acc, ReadOnlySpan<short> b)
-    {
-        for (var i = 0; i < N; i++)
-        {
-            var sum = acc[i] + b[i];
-            acc[i] = (short)(sum >= Q ? sum - Q : sum);
-        }
-    }
-
-    private static void PolySubInPlaceScalar(short[] acc, ReadOnlySpan<short> b)
-    {
-        for (var i = 0; i < N; i++)
-        {
-            var diff = acc[i] - b[i];
-            acc[i] = (short)(diff < 0 ? diff + Q : diff);
-        }
-    }
-
-    private static short Reduce(int x)
-    {
-        var r = x % Q;
-        if (r < 0)
-        {
-            r += Q;
-        }
-        return (short)r;
-    }
-
-    private static byte[] Prf(ReadOnlySpan<byte> seed, byte nonce, int outLen)
+    private static void SamplePolyCbd(ReadOnlySpan<byte> seed, byte nonce, int eta, Span<short> polynomial)
     {
         Span<byte> input = stackalloc byte[33];
-        seed.CopyTo(input);
-        input[32] = nonce;
-        return Shake256(input, outLen);
+        Span<byte> prf = stackalloc byte[64 * eta];
+        try
+        {
+            seed.CopyTo(input);
+            input[32] = nonce;
+            Keccak.Hash(input, 136, prf, 0x1F);
+            var bitPos = 0;
+            for (var i = 0; i < N; i++)
+            {
+                var a = 0;
+                var b = 0;
+                for (var j = 0; j < eta; j++)
+                {
+                    a += GetBit(prf, bitPos++);
+                }
+                for (var j = 0; j < eta; j++)
+                {
+                    b += GetBit(prf, bitPos++);
+                }
+                polynomial[i] = Polynomial.Normalize(a - b);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(input);
+            CryptographicOperations.ZeroMemory(prf);
+        }
     }
 
-    private static byte[] Sha3_256(ReadOnlySpan<byte> input) => Keccak.Hash(input, 136, 32, 0x06);
-    private static byte[] Sha3_512(ReadOnlySpan<byte> input) => Keccak.Hash(input, 72, 64, 0x06);
-    private static byte[] Shake128(ReadOnlySpan<byte> input, int outLen) => Keccak.Hash(input, 168, outLen, 0x1F);
-    private static byte[] Shake256(ReadOnlySpan<byte> input, int outLen) => Keccak.Hash(input, 136, outLen, 0x1F);
+    private static int GetBit(ReadOnlySpan<byte> bytes, int bitPos) => (bytes[bitPos / 8] >> (bitPos % 8)) & 1;
+
+    private static void DecodePair(ReadOnlySpan<byte> bytes, out int first, out int second)
+    {
+        first = bytes[0] | ((bytes[1] & 0x0F) << 8);
+        second = (bytes[1] >> 4) | (bytes[2] << 4);
+    }
+
+    internal static void PackPoly12(ReadOnlySpan<short> polynomial, Span<byte> bytes)
+    {
+        for (var i = 0; i < N / 2; i++)
+        {
+            var first = polynomial[2 * i];
+            var second = polynomial[2 * i + 1];
+            bytes[3 * i] = (byte)first;
+            bytes[3 * i + 1] = (byte)((first >> 8) | (second << 4));
+            bytes[3 * i + 2] = (byte)(second >> 4);
+        }
+    }
+
+    internal static void UnpackPoly12(ReadOnlySpan<byte> bytes, Span<short> polynomial)
+    {
+        for (var i = 0; i < N / 2; i++)
+        {
+            DecodePair(bytes[(3 * i)..], out var first, out var second);
+            polynomial[2 * i] = Polynomial.Normalize(first - Q);
+            polynomial[2 * i + 1] = Polynomial.Normalize(second - Q);
+        }
+    }
+
+    internal static int Compress(int coefficient, int width) =>
+        (((coefficient << width) + Q / 2) / Q) & ((1 << width) - 1);
+
+    internal static int Decompress(int encoded, int width) =>
+        (encoded * Q + (1 << (width - 1))) >> width;
+
+    private static void PackCompressedPoly(ReadOnlySpan<short> polynomial, int width, Span<byte> bytes)
+    {
+        bytes.Clear();
+        for (var i = 0; i < N; i++)
+        {
+            var value = Compress(polynomial[i], width);
+            for (var bit = 0; bit < width; bit++)
+            {
+                var pos = i * width + bit;
+                bytes[pos / 8] |= (byte)(((value >> bit) & 1) << (pos % 8));
+            }
+        }
+    }
+
+    private static void UnpackCompressedPoly(ReadOnlySpan<byte> bytes, int width, Span<short> polynomial)
+    {
+        for (var i = 0; i < N; i++)
+        {
+            var value = 0;
+            for (var bit = 0; bit < width; bit++)
+            {
+                value |= GetBit(bytes, i * width + bit) << bit;
+            }
+            polynomial[i] = (short)Decompress(value, width);
+        }
+    }
+
+    private static bool ShouldUseSimd() =>
+        Vector.IsHardwareAccelerated && SimdExecutionMode != SimdMode.ForceDisabled;
 
     private sealed record Parameters(int K, int Eta1, int Eta2, int Du, int Dv);
-    private readonly record struct KpkeKeyPair(byte[] PublicKey, byte[] SecretKey);
-}
-
-internal static class Keccak
-{
-    private static readonly int[] RotationOffsets =
-    {
-        0, 1, 62, 28, 27,
-        36, 44, 6, 55, 20,
-        3, 10, 43, 25, 39,
-        41, 45, 15, 21, 8,
-        18, 2, 61, 56, 14
-    };
-
-    private static readonly ulong[] RoundConstants =
-    {
-        0x0000000000000001UL, 0x0000000000008082UL,
-        0x800000000000808AUL, 0x8000000080008000UL,
-        0x000000000000808BUL, 0x0000000080000001UL,
-        0x8000000080008081UL, 0x8000000000008009UL,
-        0x000000000000008AUL, 0x0000000000000088UL,
-        0x0000000080008009UL, 0x000000008000000AUL,
-        0x000000008000808BUL, 0x800000000000008BUL,
-        0x8000000000008089UL, 0x8000000000008003UL,
-        0x8000000000008002UL, 0x8000000000000080UL,
-        0x000000000000800AUL, 0x800000008000000AUL,
-        0x8000000080008081UL, 0x8000000000008080UL,
-        0x0000000080000001UL, 0x8000000080008008UL
-    };
-
-    public static byte[] Hash(ReadOnlySpan<byte> input, int rate, int outputLength, byte delimitedSuffix)
-    {
-        var state = new ulong[25];
-
-        var inputOffset = 0;
-        while (input.Length - inputOffset >= rate)
-        {
-            AbsorbBlock(state, input.Slice(inputOffset, rate));
-            Permute(state);
-            inputOffset += rate;
-        }
-
-        Span<byte> finalBlock = stackalloc byte[200];
-        finalBlock.Clear();
-        var remaining = input.Length - inputOffset;
-        input.Slice(inputOffset, remaining).CopyTo(finalBlock);
-        finalBlock[remaining] ^= delimitedSuffix;
-        finalBlock[rate - 1] ^= 0x80;
-
-        AbsorbBlock(state, finalBlock[..rate]);
-        Permute(state);
-
-        var output = new byte[outputLength];
-        var outOffset = 0;
-        while (outOffset < outputLength)
-        {
-            var blockLen = Math.Min(rate, outputLength - outOffset);
-            SqueezeBlock(state, output.AsSpan(outOffset, blockLen));
-            outOffset += blockLen;
-            if (outOffset < outputLength)
-            {
-                Permute(state);
-            }
-        }
-
-        return output;
-    }
-
-    private static void AbsorbBlock(ulong[] state, ReadOnlySpan<byte> block)
-    {
-        for (var i = 0; i < block.Length / 8; i++)
-        {
-            state[i] ^= ReadUInt64LittleEndian(block.Slice(i * 8, 8));
-        }
-    }
-
-    private static void SqueezeBlock(ulong[] state, Span<byte> output)
-    {
-        for (var i = 0; i < output.Length; i++)
-        {
-            var lane = i / 8;
-            var shift = (i % 8) * 8;
-            output[i] = (byte)(state[lane] >> shift);
-        }
-    }
-
-    private static ulong ReadUInt64LittleEndian(ReadOnlySpan<byte> src)
-    {
-        ulong value = 0;
-        for (var i = 0; i < 8; i++)
-        {
-            value |= ((ulong)src[i]) << (8 * i);
-        }
-        return value;
-    }
-
-    private static void Permute(ulong[] a)
-    {
-        Span<ulong> b = stackalloc ulong[25];
-        Span<ulong> c = stackalloc ulong[5];
-        Span<ulong> d = stackalloc ulong[5];
-
-        for (var round = 0; round < 24; round++)
-        {
-            for (var x = 0; x < 5; x++)
-            {
-                c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-            }
-
-            for (var x = 0; x < 5; x++)
-            {
-                d[x] = c[(x + 4) % 5] ^ RotateLeft(c[(x + 1) % 5], 1);
-            }
-
-            for (var i = 0; i < 25; i++)
-            {
-                a[i] ^= d[i % 5];
-            }
-
-            for (var x = 0; x < 5; x++)
-            {
-                for (var y = 0; y < 5; y++)
-                {
-                    var idx = x + 5 * y;
-                    var newX = y;
-                    var newY = (2 * x + 3 * y) % 5;
-                    b[newX + 5 * newY] = RotateLeft(a[idx], RotationOffsets[idx]);
-                }
-            }
-
-            for (var x = 0; x < 5; x++)
-            {
-                for (var y = 0; y < 5; y++)
-                {
-                    a[x + 5 * y] = b[x + 5 * y] ^ ((~b[((x + 1) % 5) + 5 * y]) & b[((x + 2) % 5) + 5 * y]);
-                }
-            }
-
-            a[0] ^= RoundConstants[round];
-        }
-    }
-
-    private static ulong RotateLeft(ulong x, int n) => (x << n) | (x >> (64 - n));
 }
