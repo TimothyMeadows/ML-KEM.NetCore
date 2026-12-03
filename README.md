@@ -1,275 +1,86 @@
 # ML-KEM.NetCore
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![nuget](https://img.shields.io/nuget/v/ML-KEM.NetCore.svg)](https://www.nuget.org/packages/ML-KEM.NetCore/)
 
-`ML-KEM.NetCore` is a pure managed .NET implementation of the NIST-standardized ML-KEM (Kyber) post-quantum key encapsulation mechanism.
+ML-KEM.NetCore is a managed .NET 8 implementation of ML-KEM, tested against
+FIPS 203 vectors for ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
+RFC 9936 specifies how to use ML-KEM in CMS and takes the algorithm from FIPS 203.
+[FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) · [RFC 9936](https://www.rfc-editor.org/rfc/rfc9936.html)
 
-The library targets **.NET 8** and uses [`PinnedMemory`](https://github.com/TimothyMeadows/PinnedMemory) for secret key and shared secret material to improve lifecycle control.
-
----
-
-## Table of contents
-
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick start](#quick-start)
-  - [Pinned-memory encapsulation flow](#pinned-memory-encapsulation-flow)
-  - [Alice/Bob key exchange flow](#alicebob-key-exchange-flow)
-- [API reference](#api-reference)
-  - [`MLKemParameterSet`](#mlkemparameterset)
-  - [`MLKem`](#mlkem)
-  - [Result types](#result-types)
-- [Parameter sizes](#parameter-sizes)
-- [Best practices](#best-practices)
-- [Validation and testing](#validation-and-testing)
-- [Development](#development)
-- [Security notes](#security-notes)
-- [License](#license)
-
----
-
-## Requirements
-
-- **.NET 8 SDK** for building and running tests.
-- Project target framework: **`net8.0`**.
-
----
-
-## Installation
-
-### From source
-
-Clone the repository and reference the `MLKEM.NetCore` project from your solution.
-
-### NuGet (when published)
-
-```bash
-dotnet add package ML-KEM.NetCore
-```
-
----
+The 2.0.0 candidate has a cryptographic compatibility break with 1.0.0. Use an
+explicit protocol or format version when selecting keys or handling persisted
+ciphertexts. See the [migration runbook](docs/security/migration.md).
 
 ## Quick start
 
-### Pinned-memory encapsulation flow
+Reference `MLKEM.NetCore/MLKEM.NetCore.csproj` from your .NET 8 project.
 
 ```csharp
 using MLKEM.NetCore;
 
 var kem = new MLKem(MLKemParameterSet.MLKem768);
-var keyPair = kem.GenerateKeyPair();
+var alice = kem.GenerateKeyPair();
+using var aliceKey = alice.SecretKey;
 
-using (keyPair.SecretKey)
-{
-    var encapsulation = kem.Encapsulate(keyPair.PublicKey);
-    using (encapsulation.SharedSecret)
-    {
-        var secretKey = keyPair.SecretKey.Read().AsSpan(0, kem.SecretKeyBytes);
-        using var sharedSecretBob = kem.Decapsulate(secretKey, encapsulation.CipherText);
+var bob = kem.Encapsulate(alice.PublicKey);
+using var bobSecret = bob.SharedSecret;
 
-        // Compare or use shared secrets, then dispose to scrub.
-    }
-}
+using var aliceSecret = kem.Decapsulate(
+    aliceKey.Read().AsSpan(0, kem.SecretKeyBytes), bob.CipherText);
+
+// Use each side's shared secret in the application's authenticated protocol.
+var aliceBytes = aliceSecret.Read().AsSpan(0, kem.SharedSecretBytes);
+var bobBytes = bobSecret.Read().AsSpan(0, kem.SharedSecretBytes);
 ```
 
-### Alice/Bob key exchange flow
+Dispose the pinned key and shared-secret buffers promptly. `Read()` exposes
+the backing array, which can be larger than the logical value. Use the
+advertised byte lengths and do not access the array after disposal. Holding
+a span or array reference does not extend the lifetime of the pinned buffer.
+Inputs should remain stable while an operation reads them.
 
-```csharp
-using System.Security.Cryptography;
-using MLKEM.NetCore;
+## Key and ciphertext formats
 
-var kem = new MLKem(MLKemParameterSet.MLKem768);
+| Parameter set | Public key | Expanded private key | Ciphertext | Shared secret |
+| --- | ---: | ---: | ---: | ---: |
+| `MLKem512` | 800 | 1632 | 768 | 32 |
+| `MLKem768` | 1184 | 2400 | 1088 | 32 |
+| `MLKem1024` | 1568 | 3168 | 1568 | 32 |
 
-// Alice creates a long-term key pair and shares her public key.
-var aliceKeyPair = kem.GenerateKeyPair();
-using (aliceKeyPair.SecretKey)
-{
-    // Bob encapsulates to Alice's public key.
-    var bobEncapsulation = kem.Encapsulate(aliceKeyPair.PublicKey);
-    using (bobEncapsulation.SharedSecret)
-    {
-        var bobSharedSecret = bobEncapsulation.SharedSecret.Read().AsSpan(0, kem.SharedSecretBytes);
+Sizes are in bytes. The expanded private key is `dkPKE || ek || H(ek) || z`.
+A compact 64-byte `d || z` seed can be expanded with `GenerateKeyPair(d, z)`.
+The deterministic APIs accept exactly 32 bytes per seed or encapsulation
+message and are intended for seed expansion, test vectors, or protocols
+that enforce their own fresh private randomness. Ordinary callers should use
+`GenerateKeyPair()` and `Encapsulate(publicKey)`.
 
-        // Alice decapsulates Bob's ciphertext using her secret key.
-        var aliceSecretKey = aliceKeyPair.SecretKey.Read().AsSpan(0, kem.SecretKeyBytes);
-        using var aliceSharedSecretPinned = kem.Decapsulate(aliceSecretKey, bobEncapsulation.CipherText);
-        var aliceSharedSecret = aliceSharedSecretPinned.Read().AsSpan(0, kem.SharedSecretBytes);
+Encapsulation rejects an incorrectly sized key or a noncanonical public
+polynomial. Decapsulation rejects incorrectly sized inputs and a mismatch
+between the embedded public key and its stored hash. For an invalid ciphertext
+of the correct size and a valid key, it derives a rejection secret from
+`SHAKE256(z || ciphertext, 32)` and returns it through the same API as a
+successful shared secret. Applications should authenticate the payload using
+their protocol and should keep key validation errors distinct from payload
+authentication failures.
 
-        var sameSecret = CryptographicOperations.FixedTimeEquals(bobSharedSecret, aliceSharedSecret);
-        Console.WriteLine($"Alice and Bob share the same secret: {sameSecret}");
-    }
-}
+## Validation and security scope
+
+```sh
+dotnet test MLKEM.sln -c Release
 ```
 
----
+The tests use pinned NIST ACVP fixtures and independently generated SHA3/SHAKE
+and rejection outputs. They run offline after NuGet restore. OpenSSL 3.5+
+is used as a separate interoperability oracle. See the [validation
+report](docs/security/validation.md) for commands, results, and runner scope.
 
-## API reference
-
-## `MLKemParameterSet`
-
-```csharp
-enum MLKemParameterSet
-{
-    MLKem512,
-    MLKem768,
-    MLKem1024
-}
-```
-
-Selects the NIST parameter set used by an `MLKem` instance.
-
----
-
-## `MLKem`
-
-### Constructor
-
-```csharp
-MLKem(MLKemParameterSet parameterSet)
-```
-
-### Size properties
-
-```csharp
-int PublicKeyBytes { get; }
-int SecretKeyBytes { get; }
-int CipherTextBytes { get; }
-int SharedSecretBytes { get; } // always 32
-```
-
-### Key generation
-
-```csharp
-SecureKeyPair GenerateKeyPair()
-SecureKeyPair GenerateKeyPair(ReadOnlySpan<byte> d, ReadOnlySpan<byte> z)
-```
-
-- Deterministic generation requires `d` and `z` to be exactly 32 bytes each.
-
-### Encapsulation
-
-```csharp
-EncapsulationResult Encapsulate(ReadOnlySpan<byte> publicKey)
-EncapsulationResult EncapsulateDeterministic(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> m)
-```
-
-- `EncapsulateDeterministic(...)` requires `m` to be exactly 32 bytes.
-
-### Decapsulation
-
-```csharp
-PinnedMemory<byte> Decapsulate(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> cipherText)
-```
-
-- Input lengths are validated and must match the selected parameter set sizes.
-
----
-
-## Result types
-
-```csharp
-sealed class SecureKeyPair
-{
-    byte[] PublicKey { get; }
-    PinnedMemory<byte> SecretKey { get; }
-}
-
-sealed class EncapsulationResult
-{
-    byte[] CipherText { get; }
-    PinnedMemory<byte> SharedSecret { get; }
-}
-```
-
----
-
-## Parameter sizes
-
-Per instantiated `MLKem` object:
-
-- `MLKem512`
-  - Public key: 800 bytes
-  - Secret key: 1632 bytes
-  - Ciphertext: 768 bytes
-  - Shared secret: 32 bytes
-- `MLKem768`
-  - Public key: 1184 bytes
-  - Secret key: 2400 bytes
-  - Ciphertext: 1088 bytes
-  - Shared secret: 32 bytes
-- `MLKem1024`
-  - Public key: 1568 bytes
-  - Secret key: 3168 bytes
-  - Ciphertext: 1568 bytes
-  - Shared secret: 32 bytes
-
----
-
-## Best practices
-
-1. **Use secure APIs for secret-bearing values**
-   - Use `GenerateKeyPair`, `Encapsulate`, and `Decapsulate` to keep key material in `PinnedMemory<byte>`.
-   - Dispose `PinnedMemory<byte>` instances promptly.
-
-2. **Treat parameter sets as protocol constants**
-   - Do not mix parameter sets between peers.
-   - Validate all serialized key/ciphertext lengths before use.
-
-3. **Prefer deterministic APIs only for tests/vectors**
-   - In production, use randomized `GenerateKeyPair()` and `Encapsulate()`.
-
-4. **Keep secret data lifetime short**
-   - Zero and dispose sensitive buffers as soon as possible.
-
----
-
-## Validation and testing
-
-The test suite includes:
-
-- Deterministic known-answer-style vector checks
-- Encapsulation/decapsulation round-trip checks across parameter sets
-- Ciphertext tamper rejection behavior
-- Secure API behavior and memory handling coverage
-
-Run all tests:
-
-```bash
-dotnet test MLKEM.sln
-```
-
----
-
-## Development
-
-### Build
-
-```bash
-dotnet build MLKEM.sln
-```
-
-### Test
-
-```bash
-dotnet test MLKEM.sln
-```
-
----
-
-## Security notes
-
-This implementation follows ML-KEM constructions in **RFC 9936**, including a rejection-sampling path that continues SHAKE output generation until enough coefficients are produced.
-
-Current hardening in this repository:
-
-- Decapsulation uses constant-time ciphertext validation with fallback to `z` on invalid ciphertext.
-- Sensitive intermediates in decapsulation are explicitly zeroed before returning.
-- All secret key and shared secret APIs expose `PinnedMemory<byte>` for deterministic cleanup of secret-bearing values.
-- Public keys and ciphertext remain `byte[]` for interoperability, while key material is pinned.
-
----
+The implementation wipes its owned secret buffers and uses PinnedMemory
+2.0.1 for returned secrets. OS page locking is best effort. Explicit cleanup
+covers owned buffers and carries no guarantee about registers, historical
+GC copies, or operating-system snapshots. FIPS 203 vector results do not
+establish FIPS 140 validation. Runtime code-generation evidence is scoped to
+the platforms and modes recorded in the validation report.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+[MIT](LICENSE)
