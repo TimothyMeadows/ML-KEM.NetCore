@@ -12,7 +12,7 @@ GitHub main matched the audited commit. Source fixes are recorded in `89f6961`.
 - [x] F05: wipe owned buffers on success and failure and check retained scratch and pin sources
 - [x] Pass all six interoperability combinations and add the Release CI workflow
 - [x] Document the 2.0.0 compatibility break and prepare the migration runbook
-- [ ] Collect Windows x64 and hosted Linux CI results from the branch
+- [x] Collect Windows x64 and hosted Linux CI results from the branch
 
 ## Finding closure
 
@@ -27,5 +27,5 @@ GitHub main matched the audited commit. Source fixes are recorded in `89f6961`.
 
 The [validation report](validation.md) records exact commands, scope and
 evidence. The [implementation notes](implementation.md) record arithmetic
-bounds and buffer ownership. Release acceptance remains pending Windows and
-hosted CI evidence.
+bounds and buffer ownership. All five hosted jobs passed for the re-audited
+revision. [GitHub Actions run](https://github.com/TimothyMeadows/ML-KEM.NetCore/actions/runs/47201231536)

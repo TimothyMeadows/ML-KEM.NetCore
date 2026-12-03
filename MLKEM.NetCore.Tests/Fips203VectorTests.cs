@@ -66,7 +66,7 @@ public class Fips203VectorTests
     {
         var kem = new MLKem(set);
         var test = Test(Group(KeyGenGroups, groupId), tcId);
-        var generated = kem.GenerateKeyPair(Hex(test, "d"), Hex(test, "z"));
+        var generated = kem.ImportSeed(Hex(test, "d"), Hex(test, "z"));
         using var dk = generated.SecretKey;
         var ekMatches = generated.PublicKey.AsSpan().SequenceEqual(Hex(test, "ek"));
         var dkMatches = dk.Read().AsSpan(0, kem.SecretKeyBytes).SequenceEqual(Hex(test, "dk"));

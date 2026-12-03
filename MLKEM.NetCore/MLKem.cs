@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using PinnedMemory;
 
 namespace MLKEM.NetCore;
 
@@ -16,7 +15,7 @@ public enum MLKemParameterSet
 
 public sealed class SecureKeyPair
 {
-    public SecureKeyPair(byte[] publicKey, PinnedMemory<byte> secretKey)
+    public SecureKeyPair(byte[] publicKey, PinnedSecret secretKey)
     {
         PublicKey = publicKey;
         SecretKey = secretKey;
@@ -24,12 +23,12 @@ public sealed class SecureKeyPair
 
     public byte[] PublicKey { get; }
     /// <summary>The expanded decapsulation key. The caller owns this buffer and must dispose it.</summary>
-    public PinnedMemory<byte> SecretKey { get; }
+    public PinnedSecret SecretKey { get; }
 }
 
 public sealed class EncapsulationResult
 {
-    public EncapsulationResult(byte[] cipherText, PinnedMemory<byte> sharedSecret)
+    public EncapsulationResult(byte[] cipherText, PinnedSecret sharedSecret)
     {
         CipherText = cipherText;
         SharedSecret = sharedSecret;
@@ -37,7 +36,7 @@ public sealed class EncapsulationResult
 
     public byte[] CipherText { get; }
     /// <summary>The 32-byte shared secret. The caller owns this buffer and must dispose it.</summary>
-    public PinnedMemory<byte> SharedSecret { get; }
+    public PinnedSecret SharedSecret { get; }
 }
 
 /// <summary>Performs FIPS 203 key generation, encapsulation and decapsulation.</summary>
@@ -56,15 +55,15 @@ public sealed class MLKem
     internal static SimdMode SimdExecutionMode { get; set; } = SimdMode.Auto;
 
     private readonly Parameters _p;
-    private readonly Func<byte[], PinnedMemory<byte>> _pin;
+    private readonly Func<byte[], PinnedSecret> _pin;
 
     public MLKem(MLKemParameterSet parameterSet)
-        : this(parameterSet, static source => new PinnedMemory<byte>(source, zero: false, locked: true))
+        : this(parameterSet, static source => new PinnedSecret(source))
     {
     }
 
     // Allows tests to observe the actual source and simulate a pin failure.
-    internal MLKem(MLKemParameterSet parameterSet, Func<byte[], PinnedMemory<byte>> pin)
+    internal MLKem(MLKemParameterSet parameterSet, Func<byte[], PinnedSecret> pin)
     {
         _pin = pin;
         _p = parameterSet switch
@@ -89,7 +88,7 @@ public sealed class MLKem
         try
         {
             RandomNumberGenerator.Fill(seeds);
-            return GenerateKeyPair(seeds[..32], seeds[32..]);
+            return ImportSeed(seeds[..32], seeds[32..]);
         }
         finally
         {
@@ -98,15 +97,15 @@ public sealed class MLKem
     }
 
     /// <summary>Expands the caller's two 32-byte FIPS 203 seeds into a key pair.</summary>
-    /// <remarks>For seed import and testing. Keep both seeds private and use independent uniform randomness when generating them.</remarks>
-    public SecureKeyPair GenerateKeyPair(ReadOnlySpan<byte> d, ReadOnlySpan<byte> z)
+    /// <remarks>Protect both seeds as private-key material. For fresh key pairs, use the parameterless GenerateKeyPair method.</remarks>
+    public SecureKeyPair ImportSeed(ReadOnlySpan<byte> d, ReadOnlySpan<byte> z)
     {
         RequireLength(d, 32, nameof(d));
         RequireLength(z, 32, nameof(z));
 
         var ek = new byte[PublicKeyBytes];
         var dk = new byte[SecretKeyBytes];
-        PinnedMemory<byte>? pinned = null;
+        PinnedSecret? pinned = null;
         try
         {
             KpkeKeyGen(d, ek, dk.AsSpan(0, PkeKeyBytes));
@@ -142,8 +141,8 @@ public sealed class MLKem
     }
 
     /// <summary>Encapsulates using a caller-provided 32-byte FIPS 203 message.</summary>
-    /// <remarks>For testing or protocols that supply fresh, private, uniform randomness. Do not reuse the message.</remarks>
-    public EncapsulationResult EncapsulateDeterministic(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> m)
+    /// <remarks>Used by the RNG-backed entry point and the conformance tests.</remarks>
+    internal EncapsulationResult EncapsulateDeterministic(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> m)
     {
         RequireLength(publicKey, PublicKeyBytes, nameof(publicKey));
         RequireLength(m, 32, nameof(m));
@@ -156,7 +155,7 @@ public sealed class MLKem
         Span<byte> gInput = stackalloc byte[64];
         Span<byte> gOutput = stackalloc byte[64];
         var key = new byte[32];
-        PinnedMemory<byte>? pinned = null;
+        PinnedSecret? pinned = null;
         try
         {
             m.CopyTo(gInput);
@@ -182,7 +181,7 @@ public sealed class MLKem
 
     /// <summary>Decapsulates a ciphertext with an expanded FIPS 203 decapsulation key.</summary>
     /// <remarks>Returns an implicit-rejection key for an invalid ciphertext of the correct size. Dispose the returned buffer.</remarks>
-    public PinnedMemory<byte> Decapsulate(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> cipherText)
+    public PinnedSecret Decapsulate(ReadOnlySpan<byte> secretKey, ReadOnlySpan<byte> cipherText)
     {
         RequireLength(secretKey, SecretKeyBytes, nameof(secretKey));
         RequireLength(cipherText, CipherTextBytes, nameof(cipherText));
