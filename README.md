@@ -7,10 +7,6 @@ FIPS 203 vectors for ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
 RFC 9936 specifies how to use ML-KEM in CMS and takes the algorithm from FIPS 203.
 [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) · [RFC 9936](https://www.rfc-editor.org/rfc/rfc9936.html)
 
-The 2.0.0 candidate has a cryptographic compatibility break with 1.0.0. Use an
-explicit protocol or format version when selecting keys or handling persisted
-ciphertexts. See the [migration runbook](docs/security/migration.md).
-
 ## Quick start
 
 Reference `MLKEM.NetCore/MLKEM.NetCore.csproj` from your .NET 8 project.
