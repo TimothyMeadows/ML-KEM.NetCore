@@ -7,6 +7,20 @@ FIPS 203 vectors for ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
 RFC 9936 specifies how to use ML-KEM in CMS and takes the algorithm from FIPS 203.
 [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) · [RFC 9936](https://www.rfc-editor.org/rfc/rfc9936.html)
 
+## Upgrading to 2.0.0
+
+Version 2.0.0 adopts the FIPS 203 key and ciphertext formats. Legacy 1.x and
+standard values have the same byte lengths, so select the format through
+versioned application metadata and coordinate upgrades with peers. Use fresh
+standard key pairs and rewrap persisted data through the approved migration
+path before retiring legacy keys.
+
+Use the RNG-backed `GenerateKeyPair()` and `Encapsulate(publicKey)` APIs in
+applications. Replace explicit `PinnedMemory<byte>` result types with
+`PinnedSecret`, and use `ImportSeed(d, z)` to recover a standard key from
+stored seeds. A saved 1.x seed expands to a different key under 2.0.0. Protect
+seeds as private-key material. [Migration runbook](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/migration.md)
+
 ## Quick start
 
 Reference `MLKEM.NetCore/MLKEM.NetCore.csproj` from your .NET 8 project.
@@ -59,9 +73,6 @@ successful shared secret. Applications should authenticate the payload using
 their protocol and should keep key validation errors distinct from payload
 authentication failures.
 
-For upgrades involving persisted keys or ciphertexts, see the
-[migration runbook](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/migration.md).
-
 ## Validation and security scope
 
 ```sh
@@ -79,6 +90,21 @@ covers owned buffers and carries no guarantee about registers, historical
 GC copies, or operating-system snapshots. FIPS 203 vector results do not
 establish FIPS 140 validation. Runtime code-generation evidence is scoped to
 the platforms and modes recorded in the validation report.
+
+## Security audit and review
+
+The audit fixes correct K-PKE polynomial encoding and matrix order, successful
+shared-secret derivation and implicit rejection, secret-dependent bit packing,
+key validation, secret-buffer cleanup, and arithmetic overflow. The follow-up
+review verified exact-length independent secret clones, exception-safe
+cleanup, and internal-only deterministic encapsulation. It also checked the
+test dependency graph and the packaged migration link. [Original fixes](https://github.com/TimothyMeadows/ML-KEM.NetCore/pull/2) · [Re-audit and follow-up fixes](https://github.com/TimothyMeadows/ML-KEM.NetCore/pull/3)
+
+The audited build passed 331 Release tests in each Linux and Windows x64
+default and scalar configuration. The OpenSSL 3.5.7 oracle matched 180 NIST
+algorithm cases and passed both interoperability directions for all three
+parameter sets. Generated-code and timing review covers Linux x64.
+[Passing CI](https://github.com/TimothyMeadows/ML-KEM.NetCore/actions/runs/47205398686) · [Validation record](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/validation.md)
 
 ## License
 
