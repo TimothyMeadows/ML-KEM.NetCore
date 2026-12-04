@@ -21,8 +21,11 @@ to the standard key under 2.0.0 and cannot reproduce the previous output.
 - Use `PinnedSecret` for explicit variable types that previously used
   `PinnedMemory<byte>`. This affects the secret key and shared secret result
   properties, the return type of `Decapsulate`, and the result constructors.
-  Existing `using` and `Read().AsSpan()` patterns still work. A returned
-  buffer's length is exactly `Length`. Dispose cloned buffers independently.
+  Dispose result containers or their owned secrets using `using`. Use
+  `CopyTo(destination)` to export into storage you control. `Read()`
+  returns an independent snapshot of exactly `Length` bytes, and editing
+  that array changes only the snapshot. Clear exports after use and
+  dispose cloned buffers independently.
 - Replace `GenerateKeyPair(d, z)` with `ImportSeed(d, z)` for stored seeds.
   Keep both seeds private. Use `GenerateKeyPair()` when generating new keys.
 - Use `Encapsulate(publicKey)` for production encapsulation. It obtains

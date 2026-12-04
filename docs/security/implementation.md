@@ -37,25 +37,41 @@ exercises this input along with canonical zero, unit, alternating and
 deterministically generated inputs. Each production accumulator starts from
 an explicitly initialized polynomial.
 
+## Division-free reduction and compression
+
+On .NET 8 x64, the earlier `% Q` and `/ Q` instructions in reduction and
+compression produced integer divides under Tier 0. Their latency can depend
+on the operand on some CPUs. The arithmetic now estimates unsigned division
+with a multiply by `floor(2^32 / 3329) = 1,290,167` and a 32-bit shift.
+For any 32-bit unsigned input, the reciprocal approximation underestimates
+the exact quotient by at most one. The provisional remainder therefore
+lies in `[0, 2Q)`. A sign-mask correction yields the exact quotient or
+canonical remainder. Signed reduction obtains the unsigned magnitude,
+then reapplies the sign and normalizes.
+
+`tools/check_cold_arithmetic.sh` exercises the actual Release KEM in a
+fresh process and checks Tier 0 for an integer divide in reduction,
+compression, and their quotient helpers. This check covers Linux x64.
+It does not establish whole-program constant-time behavior on every runtime.
+
 ## Secret ownership
 
 | Owned storage | Owner and cleanup |
 | --- | --- |
 | RNG-generated d, z and m | Randomized entry points own the stack spans. The spans are wiped in `finally`, including RNG and deterministic-operation failures. |
 | Key generation seed input, G output including sigma, sampled s, coefficient and NTT copies of e and accumulated t | `KpkeKeyGen` owns these stack spans and wipes them in `finally`. The sampled matrix span contains public coefficients only. |
-| dkPKE and expanded dk | Key generation writes dkPKE directly into the expanded dk array. Key generation clears that source in `finally` after `PinnedSecret` copies it, or on any failure. If result construction fails after pinning, the pinned buffer is disposed. |
-| Encapsulation m, H(ek), K and r | Encapsulation owns the G input containing its snapshot of m and the G output containing K and r. Those stack spans and the heap source for the pinned K are wiped in `finally`. The public key snapshot and returned ciphertext are public. |
+| dkPKE and expanded dk | Key generation writes directly into the pinned expanded dk destination. Its owner is disposed on failure or transferred to the result. |
+| Encapsulation m, H(ek), K and r | Encapsulation owns the G input containing its snapshot of m and the G output containing K and r. Those stack spans are wiped in `finally`. K is copied directly into pinned result storage. The public key snapshot and returned ciphertext are public. |
 | PRF input and output | The CBD sampler owns a seed-plus-nonce span and a PRF output span, which it wipes in `finally`. It writes sampled coefficients into caller-owned polynomial spans. |
 | Encryption intermediates | `KpkeEncrypt` wipes the r vector, accumulator, and reusable term span, which also holds error and message polynomials. The caller owns output ciphertext. |
 | Decryption intermediates | `KpkeDecrypt` wipes decoded shat, its accumulator, and the polynomial term. The caller owns the output message span. |
-| Expanded dk snapshot, mPrime, KPrime, rPrime, z, KReject, selected secret, cPrime | Decapsulation owns the stack key snapshot, G input and output, J input containing z and the raw ciphertext snapshot, and re-encryption output. It wipes all in `finally`. The heap key holds the rejection candidate and is then overwritten with the selected candidate. It is wiped after pinning or on failure. |
+| Expanded dk snapshot, mPrime, KPrime, rPrime, z, KReject, selected secret, cPrime | Decapsulation owns the stack key snapshot, G input and output, J input containing z and the raw ciphertext snapshot, and re-encryption output. It wipes all in `finally`. The rejection candidate is computed into pinned output storage, which is also the destination of the masked selection. The owner is disposed on failure. |
 | Keccak lanes, absorption padding, B/C/D permutation arrays | `Keccak.Hash` owns the scratch for the duration of the operation and wipes it in `finally`. It leaves the caller-owned digest or XOF output available for use and cleanup. |
-| Pinned outputs, clones and raw inputs | The caller disposes returned secret keys and shared secrets. `Read()` exposes the exact-length owned backing array. Keep its owner alive and avoid concurrent mutation or disposal. Caller-owned inputs are never wiped by the library. An output or clone is copied once into its own pinned object heap array, after storage acquisition. Failed construction wipes the acquired array, and disposal and finalization wipe the owned array before releasing any OS lock that succeeded. |
+| Pinned outputs, clones and raw inputs | Each owner reserves whole, aligned pages within its pinned object heap array. The OS only receives the dedicated range. Disposal and finalization wipe the allocation before releasing any lock that succeeded. `Clone()` copies directly into an independent pinned destination. `Read()` and `CopyTo()` export caller-owned data. The caller clears exported arrays or other storage. |
 
-The cleanup tests inspect retained pin-source arrays, exercise an injected
-pinning failure at each public operation, verify the returned pinned data
-before disposal, and inspect Keccak's retained scratch after success and
-after a failure following absorption. Stack cleanup elsewhere is established
-by ownership and review of the `finally` paths. The managed runtime can create
-register, stack or GC copies beyond those owned buffers. Page locking is
-best effort and process dumps and paging remain deployment considerations.
+The cleanup tests observe output storage on success, disposal, and injected
+failure, as well as Keccak scratch after success and failed padding. The
+page-alignment test verifies disjoint ranges, and the read test confirms an
+export stays independent of its owner. Page locking remains best effort.
+The runtime or operating system may retain register, stack, crash-dump or
+other copies outside the library's explicit ownership.

@@ -26,29 +26,31 @@ seeds as private-key material. [Migration runbook](https://github.com/TimothyMea
 Reference `MLKEM.NetCore/MLKEM.NetCore.csproj` from your .NET 8 project.
 
 ```csharp
+using System.Security.Cryptography;
 using MLKEM.NetCore;
 
 var kem = new MLKem(MLKemParameterSet.MLKem768);
-var alice = kem.GenerateKeyPair();
-using var aliceKey = alice.SecretKey;
+using var alice = kem.GenerateKeyPair();
+using var bob = kem.Encapsulate(alice.PublicKey);
 
-var bob = kem.Encapsulate(alice.PublicKey);
-using var bobSecret = bob.SharedSecret;
-
-using var aliceSecret = kem.Decapsulate(
-    aliceKey.Read().AsSpan(0, kem.SecretKeyBytes), bob.CipherText);
-
-// Use each side's shared secret in the application's authenticated protocol.
-var aliceBytes = aliceSecret.Read().AsSpan(0, kem.SharedSecretBytes);
-var bobBytes = bobSecret.Read().AsSpan(0, kem.SharedSecretBytes);
+Span<byte> privateKey = stackalloc byte[kem.SecretKeyBytes];
+try
+{
+    alice.SecretKey.CopyTo(privateKey);
+    using var aliceSecret = kem.Decapsulate(privateKey, bob.CipherText);
+    // Use aliceSecret and bob.SharedSecret in an authenticated protocol.
+}
+finally
+{
+    CryptographicOperations.ZeroMemory(privateKey);
+}
 ```
 
-Dispose the `PinnedSecret` key and shared-secret buffers promptly. `Read()`
-exposes the exact-length backing array. Keep the owner alive while using the
-array or a span, avoid access after disposal, and synchronize access and
-disposal if sharing a buffer across threads. `Clone()` creates an independent
-pinned copy that also requires disposal. Inputs should remain stable while an
-operation reads them.
+Dispose key pairs, encapsulation results, and standalone `PinnedSecret`
+objects promptly. `CopyTo()` writes into caller-owned storage, and `Read()`
+returns a caller-owned snapshot. Clear exported secrets after use.
+`Clone()` creates an independent pinned copy that also requires disposal.
+Inputs should remain stable while an operation reads them.
 
 ## Key and ciphertext formats
 
@@ -85,8 +87,8 @@ is used as a separate interoperability oracle. See the [validation
 report](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/validation.md) for commands, results, and runner scope.
 
 The implementation wipes its owned secret buffers. Returned `PinnedSecret`
-objects own exact-length buffers pinned by the GC. OS page locking is best effort. Explicit cleanup
-covers owned buffers and carries no guarantee about registers, historical
+objects own pinned storage with dedicated, page-aligned lock ranges. OS page
+locking is best effort. Explicit cleanup covers owned buffers and carries no guarantee about registers, historical
 GC copies, or operating-system snapshots. FIPS 203 vector results do not
 establish FIPS 140 validation. Runtime code-generation evidence is scoped to
 the platforms and modes recorded in the validation report.
@@ -104,7 +106,9 @@ The audited build passed 331 Release tests in each Linux and Windows x64
 default and scalar configuration. The OpenSSL 3.5.7 oracle matched 180 NIST
 algorithm cases and passed both interoperability directions for all three
 parameter sets. Generated-code and timing review covers Linux x64.
-[Passing CI](https://github.com/TimothyMeadows/ML-KEM.NetCore/actions/runs/47205398686) · [Validation record](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/validation.md)
+The release candidate also uses division-free modular reduction and
+compression. A cold-start JIT check covers those routines before warmup.
+[Passing audit CI](https://github.com/TimothyMeadows/ML-KEM.NetCore/actions/runs/47205398686) · [Validation record](https://github.com/TimothyMeadows/ML-KEM.NetCore/blob/main/docs/security/validation.md)
 
 ## License
 
