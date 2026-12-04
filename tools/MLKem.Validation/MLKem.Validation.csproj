@@ -6,6 +6,6 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../MLKEM.NetCore/MLKEM.NetCore.csproj" />
+    <ProjectReference Include="../../MLKEM.NetCore/MLKEM.NetCore.csproj" AdditionalProperties="EnableMlKemTestAccess=true" />
   </ItemGroup>
 </Project>

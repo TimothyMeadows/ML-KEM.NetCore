@@ -8,6 +8,8 @@ internal static class Polynomial
 {
     internal const int N = 256;
     internal const int Q = 3329;
+    // floor(2^32 / Q). The estimated quotient is exact or one too small for any uint.
+    private const uint QReciprocal = 1_290_167;
     private const int Zeta = 17;
     private const int Inverse128 = 3303;
     private static readonly short[] Zetas = CreateZetas();
@@ -15,9 +17,20 @@ internal static class Polynomial
 
     internal static short Reduce(int value)
     {
-        var residue = value % Q;
-        return (short)(residue + ((residue >> 31) & Q));
+        var sign = value >> 31;
+        var magnitude = unchecked((uint)((value ^ sign) - sign));
+        var residue = Normalize((int)(magnitude - EstimateQuotient(magnitude) * Q) - Q);
+        return Normalize((residue ^ sign) - sign);
     }
+
+    internal static uint DivideByQ(uint value)
+    {
+        var quotient = EstimateQuotient(value);
+        var correction = 1 + (((int)(value - quotient * Q) - Q) >> 31);
+        return quotient + (uint)correction;
+    }
+
+    private static uint EstimateQuotient(uint value) => (uint)(((ulong)value * QReciprocal) >> 32);
 
     internal static short Normalize(int value) => (short)(value + ((value >> 31) & Q));
 

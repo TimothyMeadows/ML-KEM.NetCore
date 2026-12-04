@@ -13,13 +13,21 @@
     <Description>Managed .NET 8 implementation of FIPS 203 ML-KEM.</Description>
     <Copyright>Copyright © Timothy D Meadows II</Copyright>
     <PackageProjectUrl>https://github.com/TimothyMeadows/ML-KEM.NetCore</PackageProjectUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/TimothyMeadows/ML-KEM.NetCore</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <AssemblyName>ML-KEM.NetCore</AssemblyName>
   </PropertyGroup>
 
-  <ItemGroup>
+  <PropertyGroup Condition="'$(EnableMlKemTestAccess)' == 'true'">
+    <OutputPath>bin/test-access/$(Configuration)/</OutputPath>
+    <IntermediateOutputPath>obj/test-access/$(Configuration)/</IntermediateOutputPath>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(EnableMlKemTestAccess)' == 'true'">
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
       <_Parameter1>MLKEM.NetCore.Tests</_Parameter1>
     </AssemblyAttribute>

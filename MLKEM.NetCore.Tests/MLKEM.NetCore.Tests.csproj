@@ -23,7 +23,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\MLKEM.NetCore\MLKEM.NetCore.csproj" />
+    <ProjectReference Include="..\MLKEM.NetCore\MLKEM.NetCore.csproj" AdditionalProperties="EnableMlKemTestAccess=true" />
     <None Update="TestVectors/*.json;TestVectors/*.bin" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

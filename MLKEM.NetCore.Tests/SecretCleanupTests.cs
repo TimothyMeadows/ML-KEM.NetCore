@@ -57,24 +57,17 @@ public class SecretCleanupTests
     [InlineData(Operation.KeyGeneration, true)]
     [InlineData(Operation.Encapsulation, true)]
     [InlineData(Operation.Decapsulation, true)]
-    public void OwnedPinSourceIsClearedOnSuccessAndFailure(Operation operation, bool fail)
+    public void OwnedOutputIsClearedOnDisposalAndFailure(Operation operation, bool fail)
     {
         var (dk, ciphertext, _) = Fips203VectorTests.ValidDecapsulation(MLKemParameterSet.MLKem768);
         var ek = dk.AsSpan(1152, 1184).ToArray();
         byte[]? retained = null;
-        byte[]? expected = null;
-        var fault = new InvalidOperationException("Injected output pin failure");
-        var kem = new MLKem(MLKemParameterSet.MLKem768, source =>
-        {
-            retained = source;
-            Assert.Contains(source, value => value != 0);
-            if (fail)
+        var kem = new MLKem(MLKemParameterSet.MLKem768, length =>
+            new PinnedSecret(length - (fail ? 1 : 0), (buffer, _, _) =>
             {
-                throw fault;
-            }
-            expected = source.ToArray(); // These are deterministic public test fixtures.
-            return new PinnedSecret(source);
-        });
+                retained = buffer;
+                return false;
+            }));
 
         PinnedSecret Run() => operation switch
         {
@@ -86,18 +79,15 @@ public class SecretCleanupTests
 
         if (fail)
         {
-            Assert.Same(fault, Assert.Throws<InvalidOperationException>(() => { using var result = Run(); }));
+            // The injected destination is short, so a write fails after ownership has been acquired.
+            var error = Record.Exception(() => { using var result = Run(); });
+            Assert.True(error is ArgumentException or IndexOutOfRangeException);
         }
         else
         {
-            byte[] pinnedBacking;
-            using (var result = Run())
-            {
-                Assert.NotNull(expected);
-                pinnedBacking = result.Read();
-                Assert.True(expected.AsSpan().SequenceEqual(pinnedBacking.AsSpan(0, expected!.Length)));
-            }
-            Assert.All(pinnedBacking.Take(expected!.Length), value => Assert.Equal(0, value));
+            using var result = Run();
+            Assert.NotNull(retained);
+            Assert.Contains(retained!, value => value != 0);
         }
 
         Assert.NotNull(retained);

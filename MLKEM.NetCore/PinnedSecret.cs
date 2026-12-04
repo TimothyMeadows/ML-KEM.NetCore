@@ -3,34 +3,56 @@ using System.Security.Cryptography;
 
 namespace MLKEM.NetCore;
 
-/// <summary>Owns an exact-length, pinned copy of a secret and clears it on disposal.</summary>
-/// <remarks>Dispose promptly. Synchronize access and disposal if sharing this object between threads.</remarks>
+/// <summary>Owns pinned storage for a secret and clears it on disposal.</summary>
+/// <remarks>OS page locking is best effort. Dispose this object promptly.</remarks>
 public sealed class PinnedSecret : IDisposable
 {
+    private readonly object _gate = new();
     private byte[]? _buffer;
+    private readonly int _offset;
+    private readonly int _pageBytes;
     private readonly bool _locked;
 
-    /// <summary>Copies a secret into a new owned buffer. The caller still owns the source.</summary>
+    /// <summary>Copies a secret into new owned storage. The caller still owns the source.</summary>
     public PinnedSecret(ReadOnlySpan<byte> source)
-        : this(source, static buffer => ChangePageLock(buffer, lockPages: true))
+        : this(source.Length)
+    {
+        source.CopyTo(WritableBytes);
+    }
+
+    internal PinnedSecret(int length)
+        : this(length, static (buffer, offset, count) => ChangePageLock(buffer, offset, count, lockPages: true))
     {
     }
 
-    internal PinnedSecret(ReadOnlySpan<byte> source, Func<byte[], bool> tryLockPages)
+    internal PinnedSecret(int length, Func<byte[], int, int, bool> tryLockPages)
     {
-        Length = source.Length;
-        var buffer = GC.AllocateArray<byte>(Length, pinned: true);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        Length = length;
+
+        if (length == 0)
+        {
+            _buffer = [];
+            return;
+        }
+
+        // Reserve complete pages inside the pinned array. Even when two arrays share
+        // leading or trailing padding, each locked page belongs to exactly one owner.
+        var pageSize = Environment.SystemPageSize;
+        _pageBytes = checked(((length - 1) / pageSize + 1) * pageSize);
+        var buffer = GC.AllocateArray<byte>(checked(_pageBytes + pageSize - 1), pinned: true);
+        var address = (nuint)Marshal.UnsafeAddrOfPinnedArrayElement(buffer, 0);
+        var misalignment = (int)(address % (nuint)pageSize);
+        _offset = (pageSize - misalignment) % pageSize;
 
         try
         {
-            // Finish acquiring the storage before introducing secret bytes.
-            _locked = Length != 0 && tryLockPages(buffer);
-            source.CopyTo(buffer);
+            _locked = tryLockPages(buffer, _offset, _pageBytes);
             _buffer = buffer;
         }
         catch
         {
-            Release(buffer, _locked);
+            Release(buffer);
             throw;
         }
     }
@@ -38,21 +60,42 @@ public sealed class PinnedSecret : IDisposable
     /// <summary>The logical length of the secret in bytes.</summary>
     public int Length { get; }
 
-    /// <summary>Returns the owned buffer for use during this object's lifetime.</summary>
-    /// <remarks>Keep this object alive while using the buffer. Avoid using the buffer after disposal.</remarks>
+    // The KEM writes into this span before transferring ownership of the result.
+    internal Span<byte> WritableBytes
+    {
+        get
+        {
+            var buffer = _buffer;
+            ObjectDisposedException.ThrowIf(buffer is null, this);
+            return buffer.AsSpan(_offset, Length);
+        }
+    }
+
+    /// <summary>Returns a copy of the secret. The caller is responsible for clearing it.</summary>
     public byte[] Read()
     {
-        var buffer = Volatile.Read(ref _buffer);
-        ObjectDisposedException.ThrowIf(buffer is null, this);
-        return buffer;
+        lock (_gate)
+        {
+            return WritableBytes.ToArray();
+        }
+    }
+
+    /// <summary>Copies the secret to caller-owned storage, which the caller must clear.</summary>
+    public void CopyTo(Span<byte> destination)
+    {
+        lock (_gate)
+        {
+            WritableBytes.CopyTo(destination);
+        }
     }
 
     /// <summary>Creates a separate owned pinned buffer containing the same bytes.</summary>
     public PinnedSecret Clone()
     {
-        var clone = new PinnedSecret(Read());
-        GC.KeepAlive(this);
-        return clone;
+        lock (_gate)
+        {
+            return new PinnedSecret(WritableBytes);
+        }
     }
 
     public void Dispose()
@@ -61,31 +104,39 @@ public sealed class PinnedSecret : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    ~PinnedSecret() => DisposeBuffer();
+    ~PinnedSecret()
+    {
+        if (_buffer is not null)
+        {
+            DisposeBuffer();
+        }
+    }
 
     private void DisposeBuffer()
     {
-        var buffer = Interlocked.Exchange(ref _buffer, null);
-        if (buffer is not null)
+        lock (_gate)
         {
-            Release(buffer, _locked);
+            if (_buffer is { } buffer)
+            {
+                _buffer = null;
+                Release(buffer);
+            }
         }
     }
 
-    private static void Release(byte[] buffer, bool locked)
+    private void Release(byte[] buffer)
     {
         CryptographicOperations.ZeroMemory(buffer);
-        if (locked)
+        if (_locked)
         {
-            ChangePageLock(buffer, lockPages: false);
+            ChangePageLock(buffer, _offset, _pageBytes, lockPages: false);
         }
     }
 
-    // Buffers passed here are allocated on the pinned object heap.
-    private static bool ChangePageLock(byte[] buffer, bool lockPages)
+    private static bool ChangePageLock(byte[] buffer, int offset, int count, bool lockPages)
     {
-        var address = Marshal.UnsafeAddrOfPinnedArrayElement(buffer, 0);
-        var length = (nuint)buffer.Length;
+        var address = Marshal.UnsafeAddrOfPinnedArrayElement(buffer, offset);
+        var length = (nuint)count;
 
         try
         {
@@ -106,7 +157,7 @@ public sealed class PinnedSecret : IDisposable
         }
         catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException)
         {
-            // GC pinning and zeroization remain available when OS locking is unavailable.
+            // The buffer remains pinned when the OS page-lock call is unavailable.
         }
         finally
         {

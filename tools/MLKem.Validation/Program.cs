@@ -5,6 +5,12 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using MLKEM.NetCore;
 
+if (args is ["cold"])
+{
+    RunCold();
+    return;
+}
+
 if (args.Length == 3 && args[0] == "timing")
 {
     RunTiming(args[1], int.Parse(args[2], CultureInfo.InvariantCulture));
@@ -13,7 +19,7 @@ if (args.Length == 3 && args[0] == "timing")
 
 if (args.Length != 3 || !Enum.TryParse<MLKemParameterSet>(args[1], out var set))
 {
-    throw new ArgumentException("Usage: keygen|encap|decap MLKem512|MLKem768|MLKem1024 DIRECTORY, or timing CSV SAMPLES_PER_CLASS");
+    throw new ArgumentException("Usage: keygen|encap|decap MLKem512|MLKem768|MLKem1024 DIRECTORY, cold, or timing CSV SAMPLES_PER_CLASS");
 }
 
 var kem = new MLKem(set);
@@ -26,7 +32,7 @@ switch (args[0])
         using (keys.SecretKey)
         {
             Write("managed.ek", keys.PublicKey);
-            Write("managed.dk", keys.SecretKey.Read().AsSpan(0, kem.SecretKeyBytes));
+            WriteSecret("managed.dk", keys.SecretKey);
         }
         break;
     case "encap":
@@ -34,7 +40,7 @@ switch (args[0])
         using (encapsulated.SharedSecret)
         {
             Write("managed.ct", encapsulated.CipherText);
-            Write("managed.ss", encapsulated.SharedSecret.Read().AsSpan(0, kem.SharedSecretBytes));
+            WriteSecret("managed.ss", encapsulated.SharedSecret);
         }
         break;
     case "decap":
@@ -42,7 +48,7 @@ switch (args[0])
         try
         {
             using var result = kem.Decapsulate(dk, Read("openssl.ct"));
-            Write("managed.ss", result.Read().AsSpan(0, kem.SharedSecretBytes));
+            WriteSecret("managed.ss", result);
         }
         finally
         {
@@ -59,6 +65,37 @@ void Write(string name, ReadOnlySpan<byte> bytes)
 {
     using var file = File.Create(Path.Combine(directory, name));
     file.Write(bytes);
+}
+
+void WriteSecret(string name, PinnedSecret secret)
+{
+    Span<byte> bytes = stackalloc byte[secret.Length];
+    try
+    {
+        secret.CopyTo(bytes);
+        Write(name, bytes);
+    }
+    finally
+    {
+        CryptographicOperations.ZeroMemory(bytes);
+    }
+}
+
+static void RunCold()
+{
+    var kem = new MLKem(MLKemParameterSet.MLKem512);
+    using var pair = kem.GenerateKeyPair();
+    using var encapsulation = kem.Encapsulate(pair.PublicKey);
+    Span<byte> key = stackalloc byte[kem.SecretKeyBytes];
+    try
+    {
+        pair.SecretKey.CopyTo(key);
+        using var decapsulated = kem.Decapsulate(key, encapsulation.CipherText);
+    }
+    finally
+    {
+        CryptographicOperations.ZeroMemory(key);
+    }
 }
 
 static void RunTiming(string csv, int count)
@@ -84,13 +121,13 @@ static void RunTiming(string csv, int count)
         using var primary = keys.SecretKey;
         d[0] ^= 1;
         using var alternate = kem.ImportSeed(d, z).SecretKey;
-        var primaryKey = primary.Read().AsSpan(0, kem.SecretKeyBytes).ToArray();
-        var alternateKey = primaryKey.ToArray();
+        var primaryKey = primary.Read();
+        var alternateKey = alternate.Read();
         try
         {
             // Vary dkPKE while holding ek, its hash, z, and the raw ciphertext fixed.
             var dkPkeSize = kem.SecretKeyBytes - kem.PublicKeyBytes - 64;
-            alternate.Read().AsSpan(0, dkPkeSize).CopyTo(alternateKey);
+            primaryKey.AsSpan(dkPkeSize).CopyTo(alternateKey.AsSpan(dkPkeSize));
 
             var encapsulation = kem.EncapsulateDeterministic(keys.PublicKey, m);
             using var encapsulated = encapsulation.SharedSecret;
@@ -103,7 +140,16 @@ static void RunTiming(string csv, int count)
                 var key = secretComparison && group == 1 ? alternateKey : primaryKey;
                 var ciphertext = secretComparison || group == 1 ? modified : encapsulation.CipherText;
                 using var result = kem.Decapsulate(key, ciphertext);
-                return result.Read()[0];
+                Span<byte> shared = stackalloc byte[32];
+                try
+                {
+                    result.CopyTo(shared);
+                    return shared[0];
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(shared);
+                }
             }
 
             var sink = 0;

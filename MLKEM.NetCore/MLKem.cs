@@ -13,7 +13,7 @@ public enum MLKemParameterSet
     MLKem1024
 }
 
-public sealed class SecureKeyPair
+public sealed class SecureKeyPair : IDisposable
 {
     public SecureKeyPair(byte[] publicKey, PinnedSecret secretKey)
     {
@@ -24,9 +24,12 @@ public sealed class SecureKeyPair
     public byte[] PublicKey { get; }
     /// <summary>The expanded decapsulation key. The caller owns this buffer and must dispose it.</summary>
     public PinnedSecret SecretKey { get; }
+
+    /// <summary>Clears and disposes the owned private key.</summary>
+    public void Dispose() => SecretKey.Dispose();
 }
 
-public sealed class EncapsulationResult
+public sealed class EncapsulationResult : IDisposable
 {
     public EncapsulationResult(byte[] cipherText, PinnedSecret sharedSecret)
     {
@@ -37,6 +40,9 @@ public sealed class EncapsulationResult
     public byte[] CipherText { get; }
     /// <summary>The 32-byte shared secret. The caller owns this buffer and must dispose it.</summary>
     public PinnedSecret SharedSecret { get; }
+
+    /// <summary>Clears and disposes the owned shared secret.</summary>
+    public void Dispose() => SharedSecret.Dispose();
 }
 
 /// <summary>Performs FIPS 203 key generation, encapsulation and decapsulation.</summary>
@@ -55,17 +61,17 @@ public sealed class MLKem
     internal static SimdMode SimdExecutionMode { get; set; } = SimdMode.Auto;
 
     private readonly Parameters _p;
-    private readonly Func<byte[], PinnedSecret> _pin;
+    private readonly Func<int, PinnedSecret> _allocateSecret;
 
     public MLKem(MLKemParameterSet parameterSet)
-        : this(parameterSet, static source => new PinnedSecret(source))
+        : this(parameterSet, static length => new PinnedSecret(length))
     {
     }
 
-    // Allows tests to observe the actual source and simulate a pin failure.
-    internal MLKem(MLKemParameterSet parameterSet, Func<byte[], PinnedSecret> pin)
+    // Allows tests to observe or fault the output allocation.
+    internal MLKem(MLKemParameterSet parameterSet, Func<int, PinnedSecret> allocateSecret)
     {
-        _pin = pin;
+        _allocateSecret = allocateSecret;
         _p = parameterSet switch
         {
             MLKemParameterSet.MLKem512 => new Parameters(2, 3, 2, 10, 4),
@@ -104,23 +110,21 @@ public sealed class MLKem
         RequireLength(z, 32, nameof(z));
 
         var ek = new byte[PublicKeyBytes];
-        var dk = new byte[SecretKeyBytes];
-        PinnedSecret? pinned = null;
+        PinnedSecret? pinned = _allocateSecret(SecretKeyBytes);
         try
         {
-            KpkeKeyGen(d, ek, dk.AsSpan(0, PkeKeyBytes));
-            ek.CopyTo(dk.AsSpan(PkeKeyBytes));
-            Keccak.Hash(ek, 136, dk.AsSpan(PkeKeyBytes + PublicKeyBytes, 32), 0x06);
-            z.CopyTo(dk.AsSpan(SecretKeyBytes - 32));
+            var dk = pinned.WritableBytes;
+            KpkeKeyGen(d, ek, dk[..PkeKeyBytes]);
+            ek.CopyTo(dk[PkeKeyBytes..]);
+            Keccak.Hash(ek, 136, dk.Slice(PkeKeyBytes + PublicKeyBytes, 32), 0x06);
+            z.CopyTo(dk[(SecretKeyBytes - 32)..]);
 
-            pinned = _pin(dk);
             var result = new SecureKeyPair(ek, pinned);
             pinned = null; // Ownership transfers to the result.
             return result;
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(dk);
             pinned?.Dispose();
         }
     }
@@ -154,7 +158,6 @@ public sealed class MLKem
 
         Span<byte> gInput = stackalloc byte[64];
         Span<byte> gOutput = stackalloc byte[64];
-        var key = new byte[32];
         PinnedSecret? pinned = null;
         try
         {
@@ -164,8 +167,8 @@ public sealed class MLKem
             var ciphertext = new byte[CipherTextBytes];
             KpkeEncrypt(ek, gInput[..32], gOutput[32..], ciphertext);
 
-            gOutput[..32].CopyTo(key);
-            pinned = _pin(key);
+            pinned = _allocateSecret(SharedSecretBytes);
+            gOutput[..32].CopyTo(pinned.WritableBytes);
             var result = new EncapsulationResult(ciphertext, pinned);
             pinned = null;
             return result;
@@ -174,7 +177,6 @@ public sealed class MLKem
         {
             CryptographicOperations.ZeroMemory(gInput);
             CryptographicOperations.ZeroMemory(gOutput);
-            CryptographicOperations.ZeroMemory(key);
             pinned?.Dispose();
         }
     }
@@ -192,7 +194,7 @@ public sealed class MLKem
         Span<byte> gOutput = stackalloc byte[64];
         Span<byte> jInput = stackalloc byte[32 + CipherTextBytes];
         Span<byte> reencryption = stackalloc byte[CipherTextBytes];
-        var key = new byte[32];
+        PinnedSecret? pinned = null;
         try
         {
             secretKey.CopyTo(dk);
@@ -212,11 +214,15 @@ public sealed class MLKem
 
             dk[^32..].CopyTo(jInput);
             ciphertext.CopyTo(jInput[32..]);
+            pinned = _allocateSecret(SharedSecretBytes);
+            var key = pinned.WritableBytes;
             Keccak.Hash(jInput, 136, key, 0x1F);
             KpkeEncrypt(ek, gInput[..32], gOutput[32..], reencryption);
             SelectSharedKey(key, gOutput[..32], CryptographicOperations.FixedTimeEquals(ciphertext, reencryption));
 
-            return _pin(key);
+            var result = pinned;
+            pinned = null;
+            return result;
         }
         finally
         {
@@ -225,7 +231,7 @@ public sealed class MLKem
             CryptographicOperations.ZeroMemory(gOutput);
             CryptographicOperations.ZeroMemory(jInput);
             CryptographicOperations.ZeroMemory(reencryption);
-            CryptographicOperations.ZeroMemory(key);
+            pinned?.Dispose();
         }
     }
 
@@ -504,7 +510,7 @@ public sealed class MLKem
     }
 
     internal static int Compress(int coefficient, int width) =>
-        (((coefficient << width) + Q / 2) / Q) & ((1 << width) - 1);
+        (int)Polynomial.DivideByQ((uint)((coefficient << width) + Q / 2)) & ((1 << width) - 1);
 
     internal static int Decompress(int encoded, int width) =>
         (encoded * Q + (1 << (width - 1))) >> width;

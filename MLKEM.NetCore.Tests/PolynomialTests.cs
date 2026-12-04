@@ -80,6 +80,33 @@ public class PolynomialTests
     }
 
     [Fact]
+    public void ReduceAndDivideMatchReferenceAtBoundaries()
+    {
+        const int q = 3329;
+        int[] signed = [int.MinValue, int.MinValue + 1, -2 * q - 1, -2 * q, -q - 1, -q, -q + 1,
+            -1, 0, 1, q - 1, q, q + 1, int.MaxValue - 1, int.MaxValue];
+        foreach (var value in signed)
+        {
+            Assert.Equal((value % q + q) % q, Polynomial.Reduce(value));
+        }
+
+        uint[] unsigned = [0, 1, q - 1, q, q + 1, 2 * q, uint.MaxValue - 1, uint.MaxValue];
+        foreach (var value in unsigned)
+        {
+            Assert.Equal(value / q, Polynomial.DivideByQ(value));
+        }
+
+        var random = new Random(3329);
+        for (var i = 0; i < 20_000; i++)
+        {
+            var value = (uint)random.NextInt64(0, 1L << 32);
+            Assert.Equal(value / q, Polynomial.DivideByQ(value));
+            var signedValue = unchecked((int)value);
+            Assert.Equal((signedValue % q + q) % q, Polynomial.Reduce(signedValue));
+        }
+    }
+
+    [Fact]
     public void EncodedCoefficientPairsAreLittleEndian()
     {
         var coefficients = new short[256];
